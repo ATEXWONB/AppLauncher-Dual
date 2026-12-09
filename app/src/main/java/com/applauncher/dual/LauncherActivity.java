@@ -135,6 +135,8 @@ public class LauncherActivity extends Activity {
         // 每次打开 App 刷新一次捐赠者名单（后台线程，走国内镜像）
         Donors.refresh(this, null);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        // 极速启动内核：宿主一打开就在后台预热引擎、缓存目标组件
+        FastCore.warmup(this);
         // 多库加载：只有初始化过才用 3 秒默认，用户在设置里改过的值要保留
         if (!prefs.contains("inject_delay_ms")) {
             prefs.edit().putInt("inject_delay_ms", 3000).apply();
@@ -224,6 +226,13 @@ public class LauncherActivity extends Activity {
 
         requestPermissionsIfNeeded();
         showDisclaimerIfNeeded();
+
+        // 无界面自测/自动化入口：am start ... --ez auto_launch true 时直接拉起当前目标应用
+        if (getIntent() != null && getIntent().getBooleanExtra("auto_launch", false)) {
+            App.log("LauncherActivity: auto_launch=true，自动启动 " + selectedPkg);
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .postDelayed(() -> launchDual(true), 3000);
+        }
     }
 
     /** 四个页面叠在 FrameLayout 里，底部导航固定不动，切换只做淡入淡出 */
@@ -1100,6 +1109,26 @@ public class LauncherActivity extends Activity {
         return s;
     }
 
+    /** 极速模式的后台存活确认：只记日志，不阻塞、不改界面 */
+    private void verifyAsync(final int gen) {
+        new Thread(() -> {
+            try {
+                long t0 = android.os.SystemClock.uptimeMillis();
+                int pid = waitGuestPid(12000);
+                if (pid > 0) {
+                    App.log("FastCore: 后台确认 进程已出现 pid=" + pid + " 用时="
+                            + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+                    sleepQuiet(4000);
+                    App.log("FastCore: 后台确认 pid=" + pid + " 存活=" + isPidAlive(pid));
+                } else {
+                    App.log("FastCore: 后台确认 12 秒内未见分身进程（可能仍在冷启动或被拒）");
+                }
+            } catch (Throwable t) {
+                App.log("FastCore: 后台确认异常", t);
+            }
+        }, "fast-verify").start();
+    }
+
     /** 发布版已移除崩溃自愈，这里不再做任何监视/重启 */
     private void startAutoHealWatch(final String pkg, final int gen) { }
 
@@ -1137,18 +1166,22 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** 引擎没就绪时先等它，别一上来就 startActivity（冷启动第一次最容易失败） */
+    /** 引擎没就绪时先等它，别一上来就 startActivity（极速模式下预热过就直接放行） */
     private boolean ensureEngineReady() {
-        for (int i = 0; i < 6; i++) {
+        if (FastCore.engineReady()) {
+            App.log("ensureEngineReady: 预热已就绪，直接启动");
+            return true;
+        }
+        for (int i = 0; i < 4; i++) {
             try { if (VirtualCore.get().isEngineLaunched()) return true; } catch (Throwable t) { App.log("isEngineLaunched failed", t); }
             try {
                 App.log("ensureEngineReady: waiting engine, round " + (i + 1));
                 VirtualCore.get().waitForEngine();
             } catch (Throwable t) { App.log("waitForEngine failed", t); }
             try { if (VirtualCore.get().isEngineLaunched()) return true; } catch (Throwable ignored) { }
-            try { Thread.sleep(1000); } catch (InterruptedException ignored) { }
+            try { Thread.sleep(500); } catch (InterruptedException ignored) { }
         }
-        App.log("ensureEngineReady: TIMEOUT, continue anyway");
+        App.log("ensureEngineReady: 超时，继续尝试启动（失败会重试）");
         return false;
     }
 
@@ -1157,6 +1190,19 @@ public class LauncherActivity extends Activity {
     }
 
     private int launchUserDirect(int userId, String pkg) {
+        // 极速内核：user0 且组件已缓存时直接按 ComponentName 拉起，省掉一次包解析
+        if (userId == 0) {
+            String cached = FastCore.cachedComponent(this, pkg);
+            if (cached != null && !cached.isEmpty() && android.content.ComponentName.unflattenFromString(cached) != null) {
+                Intent fast = new Intent(Intent.ACTION_MAIN);
+                fast.addCategory(Intent.CATEGORY_LAUNCHER);
+                fast.setComponent(android.content.ComponentName.unflattenFromString(cached));
+                fast.setFlags(0x10000000);
+                int fr = VActivityManager.get().startActivity(fast, 0);
+                App.log("launchUserDirect: 命中缓存组件 " + cached + " ret=" + fr);
+                return fr;
+            }
+        }
         Context context = VirtualCore.get().getContext();
         VPackageManager pm = VPackageManager.get();
         Intent resolve = new Intent("android.intent.action.MAIN");
@@ -1225,7 +1271,9 @@ public class LauncherActivity extends Activity {
         setLaunchButtonEnabled(false);
 
         final String pkg = selectedPkg;
-        App.log("=== launchDual begin pkg=" + pkg + " force=" + force + " gen=" + gen + " (SINGLE USER0 ONLY) ===");
+        final long tClick = android.os.SystemClock.uptimeMillis();
+        App.log("=== launchDual begin pkg=" + pkg + " force=" + force + " gen=" + gen + " fast="
+                + FastCore.fastMode(this) + " (SINGLE USER0 ONLY) ===");
         // 先切到「启动中」界面，日志从这里开始滚
         showLaunchOverlay();
 
@@ -1270,6 +1318,14 @@ public class LauncherActivity extends Activity {
                         App.log("attempt " + attempt + ": " + why);
                         sleepQuiet(1000);
                         continue;
+                    }
+                    if (FastCore.fastMode(this)) {
+                        // 极速内核：拉起就返回，存活确认丢到后台线程，不阻塞启动流程
+                        ok = true;
+                        App.log("FastCore: 极速模式命中，点击→startActivity "
+                                + (android.os.SystemClock.uptimeMillis() - tClick) + "ms，跳过阻塞校验");
+                        verifyAsync(gen);
+                        break;
                     }
                     // 兜底：等进程真的出现，再观察一段时间确认它没被秒杀
                     int pid = waitGuestPid(8000);
