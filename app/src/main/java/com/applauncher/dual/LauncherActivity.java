@@ -135,7 +135,9 @@ public class LauncherActivity extends Activity {
         // 每次打开 App 刷新一次捐赠者名单（后台线程，走国内镜像）
         Donors.refresh(this, null);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        // 极速启动内核：宿主一打开就在后台预热引擎、缓存目标组件
+        // 极速启动内核 v3（元萝卜式）：宿主一打开就在后台预热引擎 + 缓存组件 + 完整预准备
+        // （安装/存储/注入/定位/槽位进程预热），点击时只做一次 startActivity。
+        FastCore.setPreparer(this::prepareFast);
         FastCore.warmup(this);
         // 多库加载：只有初始化过才用 3 秒默认，用户在设置里改过的值要保留
         if (!prefs.contains("inject_delay_ms")) {
@@ -179,6 +181,7 @@ public class LauncherActivity extends Activity {
                             prefs.edit().putBoolean("lsp_enabled", false).apply();
                             App.log("launcher: lsp_enabled=false (confirmed)");
                             updateLspSwitchUI();
+                            rePrepareFastAsync();
                         })
                         .setNegativeButton("取消", null)
                         .show();
@@ -187,6 +190,7 @@ public class LauncherActivity extends Activity {
             prefs.edit().putBoolean("lsp_enabled", on).apply();
             App.log("launcher: lsp_enabled=" + on);
             updateLspSwitchUI();
+            rePrepareFastAsync();
         });
         updateLspSwitchUI();
         tvVlocState = findViewById(R.id.tv_vloc_state);
@@ -196,6 +200,7 @@ public class LauncherActivity extends Activity {
             prefs.edit().putBoolean("vloc_enabled", on).apply();
             App.log("vloc_enabled -> " + on);
             updateVlocSwitchUI();
+            rePrepareFastAsync();
             toastOnce(on ? "模拟定位已开启（已保存的坐标启动时生效）" : "模拟定位已关闭（所有坐标不生效）");
         });
         updateVlocSwitchUI();
@@ -450,6 +455,12 @@ public class LauncherActivity extends Activity {
         try { updateInjectUI(); } catch (Throwable ignored) { }
         try { updateUI(); } catch (Throwable ignored) { }
         try { if (currentPage != PAGE_LAUNCH) onPageShown(currentPage); } catch (Throwable ignored) { }
+        // 回到启动页（包括从设置/定位/库管理页返回）时后台刷新一次预准备，保证热槽与配置同步
+        try {
+            if (selectedPkg != null && FastCore.fastMode(this) && FastCore.isPrepared(this, selectedPkg)) {
+                prepareFastAsync();
+            }
+        } catch (Throwable ignored) { }
     }
 
     @Override
@@ -466,6 +477,8 @@ public class LauncherActivity extends Activity {
                 prefs.edit().putString(KEY_PKG, pkg).putString(KEY_LABEL, label)
                         .putString(KEY_APK_PATH, apkPath).apply();
                 App.log("selected app saved: " + pkg + " apk=" + apkPath);
+                FastCore.invalidate(this, pkg);
+                rePrepareFastAsync();
                 updateUI();
             }
         } else if (req == REQ_PICK_SO) {
@@ -526,6 +539,7 @@ public class LauncherActivity extends Activity {
                     prefs.edit().putBoolean("ext_media_dir", !on).apply();
                     App.log("ext_media_dir -> " + !on);
                     updateDataDirUI(b);
+                    rePrepareFastAsync();
                     toastOnce(!on ? "已切到 Android/media，重启分身后生效"
                             : "已切回内部目录，重启分身后生效");
                 })
@@ -543,6 +557,7 @@ public class LauncherActivity extends Activity {
         if (!on) clearInjectFlag();
         App.log("inject_enabled -> " + on);
         updateInjectUI();
+        rePrepareFastAsync();
         toastOnce(on ? "注入已开启" : "注入已关闭，本次启动不加载 SO");
     }
 
@@ -1391,6 +1406,8 @@ public class LauncherActivity extends Activity {
                 final String fpkg = pkg;
                 // 自动修复：启动成功后盯 30 秒，进程崩了自动识别特征 + 降级注入 + 重启
                 startAutoHealWatch(fpkg, gen);
+                // 启动完成后在后台重新预热一次（保持槽位热着），让下一次点击也是极速路径
+                prepareFastAsync();
                 final boolean pureMode = "INJECT_CRASH_FALLBACK".equals(fwhy);
                 // 记下这次成功的注入延迟，下次直接从这个值起步（纯净模式不算）
                 if (!pureMode) {
@@ -1476,7 +1493,90 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    /**
+     * 元萝卜式「点击之前做完全部重活」（后台线程调用）：
+     * 安装/转 dynamic → 缓存启动组件 → LSP 清单 → 注入准备 → 虚拟定位 → 虚拟存储 →
+     * 标记已预准备 → 把 guest 进程槽（:pN）提前拉起来（FastCore.prewarmSlot）。
+     * 全部成功后，点击「启动双开」的路径里就只剩一次 startActivity。
+     */
+    private boolean prepareFast(String pkg) {
+        if (pkg == null || pkg.isEmpty() || !FastCore.fastMode(this)) return false;
+        long t0 = android.os.SystemClock.uptimeMillis();
+        App.log("FastCore.prepare begin pkg=" + pkg);
+        try {
+            if (!ensureEngineReady()) { App.log("FastCore.prepare: 引擎未就绪，放弃本次预准备"); return false; }
+            removeSecondUserLeftovers(pkg);
+            boolean installed = VirtualCore.get().isAppInstalled(pkg);
+            boolean dynamic = false;
+            if (installed) {
+                InstalledAppInfo info = VirtualCore.get().getInstalledAppInfo(pkg, 0);
+                dynamic = info != null && info.dynamic;
+            }
+            if (!installed || !dynamic) {
+                App.log("FastCore.prepare: install(dynamic/no-copy) pkg=" + pkg
+                        + " installed=" + installed + " dynamic=" + dynamic);
+                VAppInstallerParams params =
+                        new VAppInstallerParams(VAppInstallerParams.MODE_FULL_INSTALL);
+                if (installed) params.addInstallFlags(VAppInstallerParams.FLAG_INSTALL_OVERRIDE_NO_CHECK);
+                VAppInstallerResult res =
+                        VirtualCore.get().installPackage(Uri.parse("package:" + pkg), params);
+                App.log("FastCore.prepare: install status=" + (res == null ? "null" : res.status));
+                if (res == null || res.status != VAppInstallerResult.STATUS_SUCCESS) return false;
+            }
+            String comp = FastCore.resolveAndCache(this, pkg);
+            if (comp == null) { App.log("FastCore.prepare: 解析不到启动组件"); return false; }
+            LspHooks.prepare(this, pkg);
+            try {
+                if (injectEnabled()) {
+                    int learned = prefs.getInt("inject_delay_ok", 0);
+                    int delay = Math.max(3000, learned);   // 与 attempt=1 时的取值保持一致
+                    prefs.edit().putInt("inject_delay_ms", delay)
+                            .putInt("inject_delay_used", delay).apply();
+                }
+            } catch (Throwable ignored) { }
+            if (!skipInjectThisLaunch) prepareInjectBeforeLaunch();
+            applyVlocBeforeLaunch(pkg);
+            applyVirtualStorage(pkg);
+            FastCore.markPrepared(this, pkg);
+            // 槽位预热放最后：前面全 OK 再把 guest 进程（:pN）提前拉起来（元萝卜的“后台保活”）
+            FastCore.prewarmSlot(this, pkg);
+            App.log("FastCore.prepare done pkg=" + pkg + " 用时="
+                    + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+            return true;
+        } catch (Throwable t) {
+            App.log("FastCore.prepare FAILED pkg=" + pkg, t);
+            return false;
+        }
+    }
+
+    /** 配置变化（换 App / 换库 / 开关 / 改目录 / 改定位）后：作废预准备并在后台重新做一遍 */
+    private void rePrepareFastAsync() {
+        final String pkg = selectedPkg;
+        if (pkg == null || !FastCore.fastMode(this)) return;
+        FastCore.invalidate(this, pkg);
+        prepareFastAsync();
+    }
+
+    /** 后台重新做一遍预准备（不作废 prepared 标记，避免准备期间点击掉回旧流程） */
+    private void prepareFastAsync() {
+        final String pkg = selectedPkg;
+        if (pkg == null || !FastCore.fastMode(this)) return;
+        Thread t = new Thread(() -> prepareFast(pkg), "fastcore-reprepare");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private boolean launchOnce(int gen, int attempt) {
+        // 元萝卜式极速路径：所有重活（安装/存储/注入/定位/槽位预热）已在点击前做完，
+        // 点击这里只剩一次 VActivityManager.startActivity —— 和元萝卜「点一下 → 直接
+        // startActivity(STUB)」一致，不做任何阻塞/等待/现场准备。
+        if (attempt == 1 && FastCore.fastMode(this) && FastCore.isPrepared(this, selectedPkg)) {
+            long t0 = android.os.SystemClock.uptimeMillis();
+            int r = FastCore.start(this, selectedPkg);
+            App.log("FastCore: 已预热直启 pkg=" + selectedPkg + " ret=" + r + " 耗时="
+                    + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+            return r == 0;
+        }
         try {
             String pkg = selectedPkg;
             App.log("VA user count=" + VUserManager.get().getUserCount() + " (only user0 is used)");
