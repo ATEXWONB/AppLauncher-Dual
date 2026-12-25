@@ -252,6 +252,9 @@ public class LauncherActivity extends Activity {
         renderCloneGrid();
 
         setupPagesAndNav();
+        // 内置 MCP 服务：把本 Activity 挂给工具层；设置里开了 MCP 开关就自动起服务
+        McpServer.attach(this);
+        McpServer.syncFromPrefs(getApplicationContext());
 
         btnLaunch.setOnClickListener(v -> { healDepth = 0; launchDual(false); });
         // 长按 = 明确要重启分身；普通点击永远只保留一个
@@ -633,6 +636,117 @@ public class LauncherActivity extends Activity {
         finally { if (in != null) try { in.close(); } catch (Throwable ignored) { } }
     }
 
+    // ===================== MCP 控制接口（McpTools 在主线程上调用） =====================
+
+    void mcpCreateClones(String pkg, String label, int count) {
+        String apk = null;
+        try {
+            ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
+            apk = ai.sourceDir;
+        } catch (Throwable ignored) { }
+        createClonesAsync(pkg, label, apk, count);
+    }
+
+    void mcpSelectClone(CloneStore.Clone c) {
+        selectedCloneId = c.id;
+        selectedPkg = c.pkg;
+        selectedLabel = c.label;
+        selectedUserId = c.userId;
+        CloneCfg.ensureFor(this, c);
+        prefs.edit().putInt("last_clone_id", c.id).putString(KEY_PKG, c.pkg)
+                .putString(KEY_LABEL, c.label).putInt("saved_user_id", c.userId).apply();
+    }
+
+    void mcpOpenConfig(CloneStore.Clone c) {
+        openCloneConfig(c);
+    }
+
+    void mcpCloseConfig() {
+        closeConfigPanel();
+    }
+
+    /** 设置某个分身的开关（null 表示不改）；改的是当前选中的分身时同步刷新界面和预热槽位 */
+    boolean mcpSetCloneCfg(int userId, Boolean inject, Boolean lsp, Boolean vloc) {
+        CloneStore.Clone c = CloneStore.byUser(this, userId);
+        if (c == null) return false;
+        CloneCfg.ensureFor(this, c);
+        if (inject != null) CloneCfg.setInject(this, userId, inject);
+        if (lsp != null) CloneCfg.setLsp(this, userId, lsp);
+        if (vloc != null) CloneCfg.setVloc(this, userId, vloc);
+        CloneStore.setCfg(this, c.id,
+                CloneCfg.inject(this, userId), CloneCfg.lsp(this, userId), CloneCfg.vloc(this, userId));
+        if (userId == selectedUserId) {
+            updateInjectUI();
+            updateLspSwitchUI();
+            updateVlocSwitchUI();
+            onCloneConfigChanged();
+        } else {
+            try { FastCore.invalidate(this, c.pkg, userId); } catch (Throwable ignored) { }
+        }
+        return true;
+    }
+
+    void mcpLaunch(boolean force) {
+        healDepth = 0;
+        launchDual(force);
+    }
+
+    void mcpShowPage(int idx) {
+        showPage(idx);
+    }
+
+    String mcpPageName() {
+        switch (currentPage) {
+            case PAGE_LIBS: return "libs";
+            case PAGE_LSP: return "lsp";
+            case PAGE_SETTINGS: return "settings";
+            default: return "launch";
+        }
+    }
+
+    boolean mcpConfigShown() {
+        return panelConfig != null && panelConfig.getVisibility() == View.VISIBLE;
+    }
+
+    int mcpSelectedCloneId() { return selectedCloneId; }
+    int mcpSelectedUserId() { return selectedUserId; }
+    String mcpSelectedPkg() { return selectedPkg; }
+    boolean mcpBusyShown() { return busyOverlay != null && busyOverlay.getVisibility() == View.VISIBLE; }
+    boolean mcpLaunchOverlayShown() { return launchOverlay != null && launchOverlay.getVisibility() == View.VISIBLE; }
+
+    void mcpRefreshSettings() {
+        try { if (settingsPage != null) settingsPage.refresh(); } catch (Throwable ignored) { }
+    }
+
+    void mcpRefreshAll() {
+        try { renderCloneGrid(); } catch (Throwable ignored) { }
+        try { updateUI(); } catch (Throwable ignored) { }
+        try { updateInjectUI(); } catch (Throwable ignored) { }
+        try { updateLspSwitchUI(); } catch (Throwable ignored) { }
+        try { updateVlocSwitchUI(); } catch (Throwable ignored) { }
+    }
+
+    boolean mcpPerformClick(int viewId) {
+        View v = findViewById(viewId);
+        if (v == null) return false;
+        v.performClick();
+        return true;
+    }
+
+    void mcpTouch(float x, float y) {
+        View decor = getWindow() == null ? null : getWindow().getDecorView();
+        if (decor == null) return;
+        long t = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent down = android.view.MotionEvent.obtain(t, t,
+                android.view.MotionEvent.ACTION_DOWN, x, y, 0);
+        android.view.MotionEvent up = android.view.MotionEvent.obtain(t, t + 60,
+                android.view.MotionEvent.ACTION_UP, x, y, 0);
+        decor.dispatchTouchEvent(down);
+        decor.dispatchTouchEvent(up);
+        down.recycle();
+        up.recycle();
+    }
+
     private void updateLspSwitchUI() {
         if (tvLspState == null) return;
         boolean on = lspEnabled();
@@ -730,6 +844,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        McpServer.attach(this);
         try { updateInjectUI(); } catch (Throwable ignored) { }
         try { updateUI(); } catch (Throwable ignored) { }
         try { if (currentPage != PAGE_LAUNCH) onPageShown(currentPage); } catch (Throwable ignored) { }

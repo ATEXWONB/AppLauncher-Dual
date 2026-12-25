@@ -47,14 +47,14 @@ android {
         //}
 
         def abiProp = project.findProperty("abi")
-        if (abiProp) {
-            // -Pabi=arm64-v8a / armeabi-v7a / x86 / x86_64 或逗号分隔的多架构（universal 包用）
-            ndk.abiFilters = abiProp.toString().split(",") as List
-        } else if (rootProject.ext.VA_MAIN_PACKAGE_32BIT) {
-            ndk.abiFilters = ["armeabi-v7a"]
-        } else {
-            ndk.abiFilters = ["arm64-v8a"]
-        }
+        // 只支持 ARM：arm32(armeabi-v7a) 和 arm64(arm64-v8a)，x86/x86_64 等其它架构一律剔除
+        def requested = []
+        if (abiProp) requested = abiProp.toString().split(",").collect { it.trim() } as List
+        else if (rootProject.ext.VA_MAIN_PACKAGE_32BIT) requested = ["armeabi-v7a"]
+        else requested = ["arm64-v8a"]
+        def armOnly = requested.findAll { it == "arm64-v8a" || it == "armeabi-v7a" }.unique()
+        if (armOnly.isEmpty()) armOnly = ["arm64-v8a"]
+        ndk.abiFilters = armOnly
         signingConfig signingConfigs.release
     }
     sourceSets {

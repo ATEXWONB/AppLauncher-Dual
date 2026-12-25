@@ -84,8 +84,135 @@ public class SettingsPage {
             }
         });
         root.findViewById(R.id.row_clear_log).setOnClickListener(v -> askClearLog());
+        setupMcpCard();
 
         refresh();
+    }
+
+    // ===================== MCP 服务开关（内置 HTTP MCP：工具控制按钮/分身/设置/内存审计） =====================
+    private TextView tvMcpState;
+
+    private int dp(float v) {
+        return (int) (v * act.getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private void setupMcpCard() {
+        try {
+            ViewGroup parent = (ViewGroup) root;
+            // root 是 ScrollView，往它里面的 LinearLayout 追加一张卡片
+            ViewGroup box = parent;
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                if (parent.getChildAt(i) instanceof ViewGroup) box = (ViewGroup) parent.getChildAt(i);
+            }
+            LinearLayout card = new LinearLayout(act);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackgroundResource(R.drawable.bg_surface);
+            card.setPadding(dp(14), dp(14), dp(14), dp(14));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(12);
+            card.setLayoutParams(lp);
+            card.setClickable(true);
+            card.setFocusable(true);
+
+            TextView title = new TextView(act);
+            title.setText("MCP 服务（局域网 HTTP · 工具控制/AI 自动化）");
+            title.setTextColor(0xFFEDEFF2);
+            title.setTextSize(15);
+            title.setTypeface(null, android.graphics.Typeface.BOLD);
+            card.addView(title);
+
+            tvMcpState = new TextView(act);
+            tvMcpState.setTextColor(0xFF7B828B);
+            tvMcpState.setTextSize(12);
+            tvMcpState.setPadding(0, dp(4), 0, 0);
+            card.addView(tvMcpState);
+
+            TextView hint = new TextView(act);
+            hint.setText("点击：开/关 MCP 服务　长按：修改端口（默认 19830）\n开启后可用 MCP 客户端连接 http://<本机IP>:端口/mcp，调用全部按钮/分身/设置/应用列表/内存审计工具");
+            hint.setTextColor(0xFF7B828B);
+            hint.setTextSize(11);
+            hint.setPadding(0, dp(6), 0, 0);
+            card.addView(hint);
+
+            card.setOnClickListener(v -> toggleMcp());
+            card.setOnLongClickListener(v -> { askMcpPort(); return true; });
+            box.addView(card);
+            refreshMcp();
+        } catch (Throwable t) {
+            App.log("SettingsPage.setupMcpCard failed", t);
+        }
+    }
+
+    private void refreshMcp() {
+        if (tvMcpState == null) return;
+        boolean on = prefs.getBoolean(McpServer.K_ENABLED, false);
+        int port = prefs.getInt(McpServer.K_PORT, McpServer.DEF_PORT);
+        boolean running = McpServer.get().isRunning();
+        int realPort = McpServer.get().port();
+        String ip = "0.0.0.0";
+        try {
+            java.util.List<java.net.NetworkInterface> nis = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces());
+            outer:
+            for (java.net.NetworkInterface ni : nis) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> as = ni.getInetAddresses();
+                while (as.hasMoreElements()) {
+                    java.net.InetAddress a = as.nextElement();
+                    if (a instanceof java.net.Inet4Address && a.isSiteLocalAddress()) {
+                        ip = a.getHostAddress();
+                        break outer;
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (on && running) {
+            try { McpTools.toolList(); } catch (Throwable ignored) { }
+            tvMcpState.setText("已开启 · http://" + ip + ":" + realPort + "/mcp（共 " + McpTools.TOOL_COUNT + " 个工具）");
+            tvMcpState.setTextColor(0xFF6AA6FF);
+        } else if (on) {
+            tvMcpState.setText("已开启但服务未运行（端口 " + port + " 可能被占用，点一下可重试）");
+            tvMcpState.setTextColor(0xFFE0A24A);
+        } else {
+            tvMcpState.setText("已关闭 · 端口 " + port + "（点击开启）");
+            tvMcpState.setTextColor(0xFF7B828B);
+        }
+    }
+
+    private void toggleMcp() {
+        boolean on = !prefs.getBoolean(McpServer.K_ENABLED, false);
+        if (on && !prefs.contains(McpServer.K_PORT)) {
+            prefs.edit().putInt(McpServer.K_PORT, McpServer.DEF_PORT).apply();
+        }
+        prefs.edit().putBoolean(McpServer.K_ENABLED, on).apply();
+        App.log("settings: mcp_enabled=" + on);
+        McpServer.syncFromPrefs(act.getApplicationContext());
+        refreshMcp();
+        LauncherActivity.toastOn(act, on ? "MCP 服务已开启" : "MCP 服务已关闭");
+    }
+
+    private void askMcpPort() {
+        final int cur = prefs.getInt(McpServer.K_PORT, McpServer.DEF_PORT);
+        final EditText et = new EditText(act);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER);
+        et.setText(String.valueOf(cur));
+        et.setSelection(et.getText().length());
+        new AlertDialog.Builder(act)
+                .setTitle("MCP 服务端口（1024–65535）")
+                .setView(et)
+                .setPositiveButton("保存", (d, w) -> {
+                    try {
+                        int p = Integer.parseInt(et.getText().toString().trim());
+                        if (p < 1024 || p > 65535) throw new IllegalArgumentException();
+                        prefs.edit().putInt(McpServer.K_PORT, p).apply();
+                        McpServer.syncFromPrefs(act.getApplicationContext());
+                        refreshMcp();
+                        LauncherActivity.toastOn(act, "MCP 端口已改为 " + p);
+                    } catch (Throwable t) {
+                        LauncherActivity.toastOn(act, "端口无效（1024–65535）");
+                    }
+                })
+                .setNegativeButton("取消", null).show();
     }
 
     public void refresh() {
@@ -119,6 +246,7 @@ public class SettingsPage {
             tvVlocSum.setText((von ? "总开关开" : "总开关关") + " · " + coords + (lat == 0 && lng == 0 ? "" : "（点我修改）"));
         }
         if (tvLogSize != null) tvLogSize.setText("当前 " + human(logFilesTotal()));
+        try { refreshMcp(); } catch (Throwable ignored) { }
     }
 
     private static String human(long b) {
