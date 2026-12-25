@@ -219,6 +219,7 @@ public class LauncherActivity extends Activity {
             syncCfgToStore();
             App.log("launcher: cfg lsp(uid=" + selectedUserId + ")=" + on);
             updateLspSwitchUI();
+            updateInjectUI();   // 方案=LSP模块 时，LSP 关闭 → 动态库也不会加载，状态文案同步变
             onCloneConfigChanged();
         });
         updateLspSwitchUI();
@@ -850,8 +851,15 @@ public class LauncherActivity extends Activity {
         if (tvInjectState == null) return;
         boolean on = injectEnabled();
         int n = enabledLibCount();
-        tvInjectState.setText(on ? "已开启（加载 " + n + " 个）" : "已关闭");
-        tvInjectState.setTextColor(on ? 0xFF6AA6FF : 0xFF7B828B);
+        boolean lspBlocked = on && !lspEnabled() && "lsp".equals(prefs.getString("so_engine", "lsp"));
+        if (lspBlocked) {
+            // 当前动态库方案是「LSP 模块加载」，而本分身的 LSP 开关关着 → 装载器不在，库不会加载
+            tvInjectState.setText("已开启（加载 " + n + " 个 · LSP 已关，本次不加载）");
+            tvInjectState.setTextColor(0xFFE0A24A);
+        } else {
+            tvInjectState.setText(on ? "已开启（加载 " + n + " 个）" : "已关闭");
+            tvInjectState.setTextColor(on ? 0xFF6AA6FF : 0xFF7B828B);
+        }
     }
 
     /** 只统计「启用」的库：列表里被单独关掉的库不该再算进全局开关的个数 */

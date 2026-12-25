@@ -113,14 +113,22 @@ public final class SoBootstrap {
             }
             boolean lspEngine = isLspEngine(ctx);
             App.log("SoBootstrap: 加载方案=" + (lspEngine ? "LSP模块" : "外挂(dlopen/xDL)"));
-            // 动态库开关：按当前 guest 分身（VA userId）独立的 cfg_inject_<uid> 判断，
-            // 与 LSP 模块开关无关。之前这里看全局 lsp_enabled，导致「关动态库开 LSP」仍加载。
+            // 动态库开关：按当前 guest 分身（VA userId）独立的 cfg_inject_<uid> 判断。
+            // 另外：加载方案=LSP 模块时，动态库必须靠 LSP 引擎装载，所以该分身 lsp 关闭也不能加载；
+            // 外挂方案（dlopen/xDL）不走 LSP，LSP 开关不影响。
             final int uid = CloneCfg.currentUid();
             if (!CloneCfg.guestInject(ctx)) {
                 App.log("SoBootstrap: uid=" + uid + " inject=false -> 不加载动态库");
                 InjectLog.w(ctx, "guest pid=" + Process.myPid() + " uid=" + uid + " SKIP: 动态库开关关闭");
                 App.log("动态库加载结果：未加载——分身 uid=" + uid + " 动态库开关关闭，本次没有加载任何库");
                 writeSummary(ctx, "未加载：uid=" + uid + " 动态库开关关闭");
+                return;
+            }
+            if (lspEngine && !CloneCfg.guestLsp(ctx)) {
+                App.log("SoBootstrap: uid=" + uid + " 方案=LSP模块 但 lsp=false -> 不加载动态库");
+                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " uid=" + uid + " SKIP: 方案=LSP模块 且 LSP 开关关闭");
+                App.log("动态库加载结果：未加载——加载方案为「LSP 模块加载」但该分身已关闭 LSP，本次没有加载任何库");
+                writeSummary(ctx, "未加载：LSP 方案但该分身关闭了 LSP 模块");
                 return;
             }
             if (AutoHeal.nowNoSo(ctx)) {
@@ -225,6 +233,14 @@ public final class SoBootstrap {
                 InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 加载库开关已关闭");
                 App.log("动态库加载结果：未加载——该分身「加载动态库」开关处于关闭");
                 writeSummary(ctx, "未加载：加载库开关关闭");
+                return;
+            }
+            // LSP 方案下 LSP 引擎就是装载器：该分身关了 LSP 模块，动态库同样不能加载
+            if (isLspEngine(ctx) && !CloneCfg.guestLsp(ctx)) {
+                App.log("SoBootstrap: uid=" + CloneCfg.currentUid() + " 方案=LSP模块 lsp=false -> skip all libs");
+                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 方案=LSP模块 且 LSP 开关已关闭");
+                App.log("动态库加载结果：未加载——加载方案为「LSP 模块加载」但该分身已关闭 LSP 模块");
+                writeSummary(ctx, "未加载：LSP 方案但该分身关闭了 LSP 模块");
                 return;
             }
         } catch (Throwable ignored) { }

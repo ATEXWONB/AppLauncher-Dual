@@ -56,8 +56,8 @@ public final class SoModule {
             return;
         }
 
-        // 动态库开关：只看当前分身（VA userId）自己的 cfg_inject_<uid>，
-        // 与 lsp 模块开关彻底解耦——关掉动态库但开着 LSP，动态库不会再被加载。
+        // 动态库开关：只看当前分身（VA userId）自己的 cfg_inject_<uid>。
+        // 关掉动态库但开着 LSP -> 不加载；反之见下面：LSP 方案下载体是 LSP，LSP 关了也不能加载。
         final int uid = CloneCfg.currentUid();
         if (!CloneCfg.guestInject(host)) {
             App.log("SoModule: uid=" + uid + " inject=false -> 不加载任何动态库 pkg=" + pkg);
@@ -74,6 +74,14 @@ public final class SoModule {
         // 选了「外挂方案」时不走内置模块，由 SoBootstrap 的兜底线程用 dlopen 加载
         if (!SoBootstrap.isLspEngine(host)) {
             App.log("SoModule: 当前为外挂方案，内置模块不接管");
+            return;
+        }
+        // 当前方案是「LSP 模块加载」：动态库本身是靠 LSP 引擎（npatch/LSPlant 模块）装进目标进程的。
+        // 这个分身把「加载 LSP 模块」关了 -> 载体没了，动态库就不该再加载（要不用 LSP 请去「动态库」
+        // 页把外挂方案切成 dlopen/xDL）。之前这里只判 inject，导致关 LSP 仍加载动态库。
+        if (!CloneCfg.guestLsp(host)) {
+            App.log("SoModule: uid=" + uid + " 方案=LSP模块 但 lsp=false -> 不加载动态库 pkg=" + pkg);
+            InjectLog.w(host, "SoModule: 加载方案=LSP模块，分身 uid=" + uid + " 已关闭 LSP 模块 -> 跳过动态库 pkg=" + pkg);
             return;
         }
 
