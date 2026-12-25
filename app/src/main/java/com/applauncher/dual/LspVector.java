@@ -215,13 +215,24 @@ public final class LspVector {
         }
     }
 
+    /** 当前 guest 进程所属的 VA 分身 userId（不同分身 → 各自独立的虚拟卡根） */
+    private static int guestUserId() {
+        try {
+            Class<?> uh = Class.forName("com.lody.virtual.os.VUserHandle");
+            Object v = uh.getMethod("myUserId").invoke(null);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) { }
+        return 0;
+    }
+
     /** VS 开了就用 VA 记的虚拟卡根，否则按宿主自己的 Android/data/<host>/files/Android_va/<uid> 算 */
     private static String virtualRoot(Context host, String pkg) {
+        int uid = guestUserId();
         try {
             Class<?> vsmC = Class.forName("com.lody.virtual.client.ipc.VirtualStorageManager");
             Object vsm = vsmC.getMethod("get").invoke(null);
-            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, 0);
-            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, 0);
+            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, uid);
+            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, uid);
             if (on instanceof Boolean && (Boolean) on && path instanceof String && !((String) path).isEmpty()) {
                 return (String) path;
             }
@@ -232,11 +243,12 @@ public final class LspVector {
                 android.content.SharedPreferences p =
                         hostCtx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE);
                 String custom = p.getString("ext_media_custom_path", "");
-                if (custom != null && !custom.trim().isEmpty()) return custom.trim();
+                if (custom != null && !custom.trim().isEmpty())
+                    return uid > 0 ? (custom.trim() + "/u" + uid) : custom.trim();
                 if (p.getBoolean("ext_media_dir", false))
-                    return "/storage/emulated/0/Android/media/com.applauncher.dual/0";
+                    return "/storage/emulated/0/Android/media/com.applauncher.dual/" + uid;
                 File ext = hostCtx.getExternalFilesDir(null);
-                if (ext != null) return new File(ext, "Android_va/" + 0).getAbsolutePath();
+                if (ext != null) return new File(ext, "Android_va/" + uid).getAbsolutePath();
             }
         } catch (Throwable ignored) { }
         return null;
@@ -245,11 +257,12 @@ public final class LspVector {
     /** 只做诊断：guest 进程里到底看到 VS 开关是啥 */
     private static void logVSState(Context host, String pkg) {
         try {
+            int uid = guestUserId();
             Class<?> vsmC = Class.forName("com.lody.virtual.client.ipc.VirtualStorageManager");
             Object vsm = vsmC.getMethod("get").invoke(null);
-            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, 0);
-            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, 0);
-            InjectLog.w(host, "VS(guest) pkg=" + pkg + " on=" + on + " path=" + path);
+            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, uid);
+            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, uid);
+            InjectLog.w(host, "VS(guest) uid=" + uid + " pkg=" + pkg + " on=" + on + " path=" + path);
         } catch (Throwable t) {
             InjectLog.w(host, "VS(guest) query failed: " + t);
         }

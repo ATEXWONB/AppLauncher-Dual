@@ -47,9 +47,28 @@ public final class ExtRoot {
         return s != null && !s.trim().isEmpty();
     }
 
-    /** 建好根与 guest 的 Android/{data,media,obb}/&lt;pkg&gt; 骨架，返回根 */
+    /**
+     * 某个分身（VA userId）专属的虚拟根：默认根末尾就是 "/0"（user0），
+     * 多开时把它换成 "/&lt;userId&gt;"，每个分身各自一张独立的虚拟 SD 卡。
+     * 自定义路径的情况在原路径后拼 "/u&lt;userId&gt;"（user0 直接用原路径）。
+     */
+    public static String resolveForUser(Context ctx, int userId) {
+        String base = resolve(ctx);
+        if (userId <= 0) return base;
+        if (!isCustom(ctx) && base.endsWith("/0")) {
+            return base.substring(0, base.length() - 2) + "/" + userId;
+        }
+        return base + "/u" + userId;
+    }
+
+    /** 建好根与 guest 的 Android/{data,media,obb}/&lt;pkg&gt; 骨架，返回根（user0，兼容旧调用） */
     public static String prepare(Context ctx, String pkg) {
-        String root = resolve(ctx);
+        return prepare(ctx, pkg, 0);
+    }
+
+    /** 建好该分身专属根与 guest 的 Android/{data,media,obb}/&lt;pkg&gt; 骨架，返回根 */
+    public static String prepare(Context ctx, String pkg, int userId) {
+        String root = resolveForUser(ctx, userId);
         pruneDup(root);
         mk(root);
         mk(root + "/Android/data/" + pkg + "/files");

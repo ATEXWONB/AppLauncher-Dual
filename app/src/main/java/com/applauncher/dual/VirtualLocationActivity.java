@@ -196,8 +196,13 @@ public class VirtualLocationActivity extends Activity {
         App.log("VirtualLocation save pkg=" + pkg + " lat=" + lat + " lng=" + lng + " enabled=" + on);
     }
 
-    /** 总部下发：mode=2（用自身位置）+ setLocation */
+    /** 总部下发：mode=2（用自身位置）+ setLocation（user0，兼容旧调用） */
     public static boolean applyToTarget(String pkg, double lat, double lng) {
+        return applyToTarget(0, pkg, lat, lng);
+    }
+
+    /** 总部下发到指定分身：VA 的虚拟定位配置按 (userId, pkg) 分开存，每个分身互不影响 */
+    public static boolean applyToTarget(int userId, String pkg, double lat, double lng) {
         try {
             VLocation loc = new VLocation();
             loc.latitude = lat;
@@ -205,24 +210,29 @@ public class VirtualLocationActivity extends Activity {
             loc.altitude = 0;
             loc.accuracy = 10f;
             loc.speed = 0f;
-            VirtualLocationManager.get().setMode(0, pkg, VirtualLocationManager.MODE_USE_SELF);
-            VirtualLocationManager.get().setLocation(0, pkg, loc);
-            App.log("VirtualLocation apply pkg=" + pkg + " loc=" + lat + "," + lng);
+            VirtualLocationManager.get().setMode(userId, pkg, VirtualLocationManager.MODE_USE_SELF);
+            VirtualLocationManager.get().setLocation(userId, pkg, loc);
+            App.log("VirtualLocation apply uid=" + userId + " pkg=" + pkg + " loc=" + lat + "," + lng);
             return true;
         } catch (Throwable t) {
-            App.log("VirtualLocation apply failed pkg=" + pkg, t);
+            App.log("VirtualLocation apply failed uid=" + userId + " pkg=" + pkg, t);
             return false;
         }
     }
 
-    /** 关掉该包的虚拟定位 */
+    /** 关掉该包的虚拟定位（user0，兼容旧调用） */
     public static boolean closeFor(String pkg) {
+        return closeFor(0, pkg);
+    }
+
+    /** 关掉指定分身的虚拟定位 */
+    public static boolean closeFor(int userId, String pkg) {
         try {
-            VirtualLocationManager.get().setMode(0, pkg, VirtualLocationManager.MODE_CLOSE);
-            App.log("VirtualLocation close pkg=" + pkg);
+            VirtualLocationManager.get().setMode(userId, pkg, VirtualLocationManager.MODE_CLOSE);
+            App.log("VirtualLocation close uid=" + userId + " pkg=" + pkg);
             return true;
         } catch (Throwable t) {
-            App.log("VirtualLocation close failed pkg=" + pkg, t);
+            App.log("VirtualLocation close failed uid=" + userId + " pkg=" + pkg, t);
             return false;
         }
     }

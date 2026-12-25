@@ -53,6 +53,9 @@
     <include layout="@layout/view_bottom_tabs" />
     </LinearLayout>
 
+    <!-- 启动配置页：盖住页面容器和底栏，点任意分身图标进入 -->
+    <include layout="@layout/panel_launch_config" />
+
     <!-- 启动中界面：整屏只有日志，从最下方向上滚；不再有转圈和状态文字 -->
     <FrameLayout
         android:id="@+id/launch_overlay"

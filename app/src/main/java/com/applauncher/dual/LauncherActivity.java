@@ -19,6 +19,9 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.view.View;
 import android.widget.Button;
+import android.widget.GridLayout;
+import android.widget.ImageView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -74,7 +77,16 @@ public class LauncherActivity extends Activity {
     private volatile boolean skipInjectThisLaunch = false;
     private volatile long lastLaunchAt = 0L;
     private String selectedPkg, selectedLabel, soName;
+    /** 当前选中的分身：selectedUserId = VA userId（多开时每个分身各不相同） */
+    private int selectedUserId = 0;
+    private int selectedCloneId = -1;
     private SharedPreferences prefs;
+
+    // ===== 多开：启动页 5 列分身网格 + 启动配置页 =====
+    private GridLayout gridClones;
+    private TextView tvCloneEmpty, tvCloneSummary, tvCfgUser;
+    private ImageView ivCfgIcon;
+    private View panelConfig;
 
     // ===== 内嵌四页 + 固定底部导航 =====
     private static final int PAGE_LAUNCH = 0, PAGE_LIBS = 1, PAGE_LSP = 2, PAGE_SETTINGS = 3;
@@ -153,13 +165,40 @@ public class LauncherActivity extends Activity {
         btnLaunch = findViewById(R.id.btn_launch);
         rowInject = findViewById(R.id.row_inject);
         rowLspSwitch = findViewById(R.id.row_lsp_switch);
-        Button btnSelect = findViewById(R.id.btn_select);
+        gridClones = findViewById(R.id.grid_clones);
+        tvCloneEmpty = findViewById(R.id.tv_clone_empty);
+        tvCloneSummary = findViewById(R.id.tv_clone_summary);
+        panelConfig = findViewById(R.id.panel_config);
+        tvCfgUser = findViewById(R.id.tv_cfg_user);
+        ivCfgIcon = findViewById(R.id.iv_cfg_icon);
+        View btnAddClone = findViewById(R.id.btn_add_clone);
+        View btnCfgBack = findViewById(R.id.btn_cfg_back);
+        if (btnAddClone != null) btnAddClone.setOnClickListener(v -> {
+            Intent i = new Intent(this, LauncherAppListActivity.class);
+            startActivityForResult(i, REQ_SELECT_APP);
+        });
+        if (btnCfgBack != null) btnCfgBack.setOnClickListener(v -> closeConfigPanel());
 
         // 恢复上次选择
         selectedPkg = prefs.getString(KEY_PKG, null);
         selectedLabel = prefs.getString(KEY_LABEL, null);
         soName = prefs.getString(KEY_SO_NAME, null);
         if (selectedPkg == null) selectedPkg = PKG;
+        // 多开：旧版单分身记录（saved_package）迁移成清单里的一条 userId=0 分身（保留 user0 的现有数据）
+        try {
+            CloneStore.addLegacyIfNeeded(this, prefs.getString(KEY_PKG, null), prefs.getString(KEY_LABEL, null));
+            java.util.List<CloneStore.Clone> clones = CloneStore.list(this);
+            if (!clones.isEmpty()) {
+                CloneStore.Clone c = CloneStore.byId(this, prefs.getInt("last_clone_id", -1));
+                if (c == null) c = clones.get(0);
+                selectedCloneId = c.id;
+                selectedPkg = c.pkg;
+                selectedLabel = c.label;
+                selectedUserId = c.userId;
+                prefs.edit().putString(KEY_PKG, c.pkg).putString(KEY_LABEL, c.label)
+                        .putInt("saved_user_id", c.userId).apply();
+            }
+        } catch (Throwable t) { App.log("restore clone selection failed", t); }
         // 老版本 files/so 的库搬到 files/libso（目录即清单），并把内置库也放进去
         SoStore.migrateLegacy(getApplicationContext());
         BuiltinSo.ensure(getApplicationContext());
@@ -218,13 +257,10 @@ public class LauncherActivity extends Activity {
             });
         }
         updateUI();
+        renderCloneGrid();
 
         setupPagesAndNav();
 
-        btnSelect.setOnClickListener(v -> {
-            Intent i = new Intent(this, LauncherAppListActivity.class);
-            startActivityForResult(i, REQ_SELECT_APP);
-        });
         btnLaunch.setOnClickListener(v -> { healDepth = 0; launchDual(false); });
         // 长按 = 明确要重启分身；普通点击永远只保留一个
         btnLaunch.setOnLongClickListener(v -> { healDepth = 0; launchDual(true); return true; });
@@ -315,8 +351,177 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    // ===== 多开：启动页 5 列分身网格 =====
+    private android.graphics.drawable.Drawable loadAppIcon(String pkg) {
+        try {
+            return getPackageManager().getApplicationIcon(pkg);
+        } catch (Throwable t) {
+            return getPackageManager().getDefaultActivityIcon();
+        }
+    }
+
+    /** 刷新启动页的分身网格：从左到右 5 列，可上下滑动；同名多开显示 应用名(序号) */
+    private void renderCloneGrid() {
+        if (gridClones == null) return;
+        final java.util.List<CloneStore.Clone> cs = CloneStore.list(this);
+        gridClones.removeAllViews();
+        if (tvCloneEmpty != null) tvCloneEmpty.setVisibility(cs.isEmpty() ? View.VISIBLE : View.GONE);
+        if (tvCloneSummary != null) {
+            java.util.HashSet<String> pk = new java.util.HashSet<>();
+            for (CloneStore.Clone c : cs) pk.add(c.pkg);
+            tvCloneSummary.setText(cs.isEmpty() ? "多开分身 · 每个分身数据独立隔离"
+                    : ("共 " + cs.size() + " 个分身 · " + pk.size() + " 个应用 · 数据互相隔离"));
+        }
+        final int cols = 5;
+        // 固定每格宽度 = 可用宽度 / 5（GridLayout 的 weight 在列数固定时不会给空列留宽度，会挤成一行 1 格）
+        int avail = getResources().getDisplayMetrics().widthPixels - (int) (32 * getResources().getDisplayMetrics().density);
+        final int colW = Math.max(1, avail / cols);
+        for (int i = 0; i < cs.size(); i++) {
+            final CloneStore.Clone c = cs.get(i);
+            View item = getLayoutInflater().inflate(R.layout.launcher_clone_item, gridClones, false);
+            ImageView iv = item.findViewById(R.id.iv_clone_icon);
+            TextView tv = item.findViewById(R.id.tv_clone_name);
+            iv.setImageDrawable(loadAppIcon(c.pkg));
+            tv.setText(cloneDisplayName(cs, c));
+            GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
+                    GridLayout.spec(i / cols), GridLayout.spec(i % cols));
+            lp.width = colW;
+            lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+            lp.setMargins(0, 0, 0, 0);
+            item.setLayoutParams(lp);
+            item.setOnClickListener(v -> openCloneConfig(c));
+            item.setOnLongClickListener(v -> { confirmDeleteClone(c); return true; });
+            gridClones.addView(item);
+        }
+    }
+
+    /** 点击网格里的任一分身 → 进入该分身专属的「启动配置」页 */
+    private void openCloneConfig(final CloneStore.Clone c) {
+        selectedCloneId = c.id;
+        selectedPkg = c.pkg;
+        selectedLabel = c.label;
+        selectedUserId = c.userId;
+        prefs.edit().putInt("last_clone_id", c.id).putString(KEY_PKG, c.pkg)
+                .putString(KEY_LABEL, c.label).putInt("saved_user_id", c.userId).apply();
+        App.log("openCloneConfig id=" + c.id + " pkg=" + c.pkg + " user=" + c.userId);
+        if (panelConfig != null) {
+            updateUI();
+            if (ivCfgIcon != null) ivCfgIcon.setImageDrawable(loadAppIcon(c.pkg));
+            panelConfig.setVisibility(View.VISIBLE);
+            panelConfig.setAlpha(0f);
+            panelConfig.animate().alpha(1f).setDuration(140).start();
+        }
+        // 进入配置页就开始后台预准备（该分身自己的 pkg@userId）
+        prepareFastAsync();
+    }
+
+    private void closeConfigPanel() {
+        if (panelConfig != null) panelConfig.setVisibility(View.GONE);
+        try { renderCloneGrid(); } catch (Throwable ignored) { }
+    }
+
+    /** 选完 App 后弹出：创建多少个分身（滑块 1~100，默认 1） */
+    private void showCreateCloneDialog(final String pkg, final String label, final String apkPath) {
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dlg.setContentView(R.layout.dialog_clone_count);
+        android.view.Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.62f);
+            w.setLayout(width, android.view.WindowManager.LayoutParams.WRAP_CONTENT);
+            w.setGravity(android.view.Gravity.CENTER);
+        }
+        TextView tvApp = dlg.findViewById(R.id.tv_dlg_app);
+        final TextView tvCount = dlg.findViewById(R.id.tv_dlg_count);
+        SeekBar sb = dlg.findViewById(R.id.sb_count);
+        tvApp.setText((label == null ? pkg : label) + " · " + pkg
+                + "（已有 " + CloneStore.countForPkg(this, pkg) + " 个分身）");
+        sb.setMax(99);
+        sb.setProgress(0);
+        tvCount.setText("1 个");
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                tvCount.setText((progress + 1) + " 个");
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) { }
+        });
+        dlg.findViewById(R.id.btn_dlg_cancel).setOnClickListener(v -> dlg.dismiss());
+        dlg.findViewById(R.id.btn_dlg_ok).setOnClickListener(v -> {
+            int count = sb.getProgress() + 1;
+            dlg.dismiss();
+            createClonesAsync(pkg, label, apkPath, count);
+        });
+        dlg.show();
+    }
+
+    /** 后台创建 N 个分身：每个分身 = 一个新 VA 用户 + installPackageAsUser，各自独立数据 */
+    private void createClonesAsync(final String pkg, final String label, final String apkPath, final int count) {
+        showBusy("正在创建 " + count + " 个分身…");
+        new Thread(() -> {
+            try {
+                ensureEngineReady();
+                CloneStore.CreateResult r = CloneStore.addClones(this, pkg, label, apkPath, count);
+                App.log("createClones: pkg=" + pkg + " want=" + count + " ok=" + r.ok
+                        + " created=" + r.created + " err=" + r.error);
+                runOnUiThread(() -> {
+                    hideBusy();
+                    renderCloneGrid();
+                    updateUI();
+                    if (r.ok) {
+                        toastOnce(r.created == count ? ("已创建 " + r.created + " 个分身")
+                                : ("仅创建 " + r.created + "/" + count + " 个：" + r.error));
+                    } else {
+                        toastOnce("创建失败：" + (r.error == null ? "未知原因" : r.error));
+                        new android.app.AlertDialog.Builder(LauncherActivity.this)
+                                .setTitle("创建分身失败")
+                                .setMessage(String.valueOf(r.error)
+                                        + "\n\n每个分身需要一个独立的 VA 用户（user0 是保底用户，最多 99 个新用户）。")
+                                .setPositiveButton("知道了", null).show();
+                    }
+                });
+            } catch (Throwable t) {
+                App.log("createClones failed", t);
+                runOnUiThread(() -> { hideBusy(); toastOnce("创建失败：" + t); });
+            }
+        }, "create-clones").start();
+    }
+
+    /** 长按网格里的分身：删除（杀掉该分身进程 → 卸载该用户的包 → 删除 VA 用户，数据一起清） */
+    private void confirmDeleteClone(final CloneStore.Clone c) {
+        final String name = cloneDisplayName(CloneStore.list(this), c);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("删除分身")
+                .setMessage("删除「" + name + "」(user" + c.userId + ")？\n该分身的应用数据（存档/登录/文件）会一起清空，其它分身不受影响。")
+                .setPositiveButton("删除", (d, w) -> new Thread(() -> {
+                    boolean ok = CloneStore.removeClone(this, c.id);
+                    App.log("removeClone id=" + c.id + " ok=" + ok);
+                    runOnUiThread(() -> {
+                        if (selectedCloneId == c.id) {
+                            java.util.List<CloneStore.Clone> left = CloneStore.list(this);
+                            if (!left.isEmpty()) {
+                                CloneStore.Clone f = left.get(0);
+                                selectedCloneId = f.id; selectedPkg = f.pkg; selectedLabel = f.label; selectedUserId = f.userId;
+                            } else {
+                                selectedCloneId = -1; selectedUserId = 0;
+                            }
+                        }
+                        if (panelConfig != null) panelConfig.setVisibility(View.GONE);
+                        renderCloneGrid();
+                        updateUI();
+                        toastOnce(ok ? ("已删除 " + name) : "删除失败，看日志");
+                    });
+                }, "remove-clone").start())
+                .setNegativeButton("取消", null)
+                .show();
+    }
     @Override
     public void onBackPressed() {
+        if (panelConfig != null && panelConfig.getVisibility() == View.VISIBLE) {
+            closeConfigPanel();
+            return;
+        }
         if (currentPage != PAGE_LAUNCH) {
             showPage(PAGE_LAUNCH);
             return;
@@ -455,9 +660,11 @@ public class LauncherActivity extends Activity {
         try { updateInjectUI(); } catch (Throwable ignored) { }
         try { updateUI(); } catch (Throwable ignored) { }
         try { if (currentPage != PAGE_LAUNCH) onPageShown(currentPage); } catch (Throwable ignored) { }
+        try { renderCloneGrid(); } catch (Throwable ignored) { }
         // 回到启动页（包括从设置/定位/库管理页返回）时后台刷新一次预准备，保证热槽与配置同步
         try {
-            if (selectedPkg != null && FastCore.fastMode(this) && FastCore.isPrepared(this, selectedPkg)) {
+            if (selectedCloneId >= 0 && selectedPkg != null && FastCore.fastMode(this)
+                    && FastCore.isPrepared(this, selectedPkg, selectedUserId)) {
                 prepareFastAsync();
             }
         } catch (Throwable ignored) { }
@@ -470,16 +677,11 @@ public class LauncherActivity extends Activity {
         if (req == REQ_SELECT_APP) {
             String pkg = data.getStringExtra(LauncherAppListActivity.EXTRA_PACKAGE);
             String label = data.getStringExtra(LauncherAppListActivity.EXTRA_LABEL);
+            String apkPath = data.getStringExtra(LauncherAppListActivity.EXTRA_APK_PATH);
             if (pkg != null) {
-                selectedPkg = pkg;
-                selectedLabel = label;
-                String apkPath = data.getStringExtra(LauncherAppListActivity.EXTRA_APK_PATH);
-                prefs.edit().putString(KEY_PKG, pkg).putString(KEY_LABEL, label)
-                        .putString(KEY_APK_PATH, apkPath).apply();
-                App.log("selected app saved: " + pkg + " apk=" + apkPath);
-                FastCore.invalidate(this, pkg);
-                rePrepareFastAsync();
-                updateUI();
+                App.log("add clone: picked app " + pkg + " (" + label + ") apk=" + apkPath);
+                prefs.edit().putString(KEY_APK_PATH, apkPath).apply();
+                showCreateCloneDialog(pkg, label, apkPath);
             }
         } else if (req == REQ_PICK_SO) {
             // 内置文件管理器选完库 → 加进多库列表
@@ -719,18 +921,18 @@ public class LauncherActivity extends Activity {
         if (t != null) t.interrupt();
     }
 
-    /** 启动前把已保存的坐标下发给这个包（总开关关着就确保它是关闭状态） */    private void applyVlocBeforeLaunch(String pkg) {
+    /** 启动前把已保存的坐标下发给这个包（总开关关着就确保它是关闭状态） */    private void applyVlocBeforeLaunch(String pkg, int userId) {
         try {
             boolean on = prefs.getBoolean("vloc_enabled", true);
             double lat = Double.longBitsToDouble(prefs.getLong("vloc_lat_bits", Double.doubleToLongBits(0)));
             double lng = Double.longBitsToDouble(prefs.getLong("vloc_lng_bits", Double.doubleToLongBits(0)));
             if (!on || lat == 0 || lng == 0) {
-                VirtualLocationActivity.closeFor(pkg);
-                App.log("vloc: disabled -> close for " + pkg);
+                VirtualLocationActivity.closeFor(userId, pkg);
+                App.log("vloc: disabled -> close for " + pkg + "@" + userId);
                 return;
             }
-            VirtualLocationActivity.applyToTarget(pkg, lat, lng);
-            InjectLog.w(this, "vloc apply pkg=" + pkg + " " + lat + "," + lng);
+            VirtualLocationActivity.applyToTarget(userId, pkg, lat, lng);
+            InjectLog.w(this, "vloc apply pkg=" + pkg + "@" + userId + " " + lat + "," + lng);
         } catch (Throwable t) { App.log("vloc apply failed", t); }
     }
 
@@ -895,8 +1097,43 @@ public class LauncherActivity extends Activity {
         return name;
     }
 
+    /** 同名多开时的显示名：应用名(序号)；只有一个分身时就是纯应用名 */
+    private String cloneDisplayName(java.util.List<CloneStore.Clone> all, CloneStore.Clone target) {
+        int seq = 0, total = 0;
+        for (CloneStore.Clone c : all) {
+            if (c.pkg.equals(target.pkg)) {
+                total++;
+                if (c.id == target.id) seq = total;
+            }
+        }
+        // 同包多开统一用该包第一个分身的名字做基底，避免旧数据里名字不一致出现「我的世界(1) / Minecraft(2)」
+        String base = null;
+        for (CloneStore.Clone c : all) {
+            if (c.pkg.equals(target.pkg) && c.label != null && !c.label.isEmpty()) { base = c.label; break; }
+        }
+        if (base == null) base = (target.label == null || target.label.isEmpty()) ? target.pkg : target.label;
+        return total > 1 ? base + "(" + seq + ")" : base;
+    }
+
+    private String displayNameOfSelected() {
+        CloneStore.Clone cur = CloneStore.byId(this, selectedCloneId);
+        if (cur != null) return cloneDisplayName(CloneStore.list(this), cur);
+        return (selectedLabel != null ? selectedLabel + "\n" : "") + selectedPkg;
+    }
+
     private void updateUI() {
-        tvSelected.setText((selectedLabel != null ? selectedLabel + "\n" : "") + selectedPkg);
+        if (tvSelected != null) tvSelected.setText(displayNameOfSelected());
+        if (tvCfgUser != null) {
+            CloneStore.Clone cur = CloneStore.byId(this, selectedCloneId);
+            if (cur != null) {
+                java.util.List<CloneStore.Clone> all = CloneStore.list(this);
+                int seq = 0, total = 0;
+                for (CloneStore.Clone c : all) if (c.pkg.equals(cur.pkg)) { total++; if (c.id == cur.id) seq = total; }
+                tvCfgUser.setText("分身 " + seq + " / 共 " + total + " 个 · 独立空间 user" + cur.userId + " · " + cur.pkg);
+            } else {
+                tvCfgUser.setText(selectedPkg);
+            }
+        }
         int libCount = 0;
         String primary = null;
         int enabledCount = 0;
@@ -973,23 +1210,35 @@ public class LauncherActivity extends Activity {
      * 以前只 sleep 300ms 就 startActivity，VA 会以为该包进程还活着，
      * 只是把旧任务提到前台 → 旧进程随后死掉 → 表现就是「第一次启动没反应，回启动器再点一次就好了」。
      */
-    private void cleanStale(String pkg) {
+    private void cleanStale(String pkg, int userId) {
         long t0 = android.os.SystemClock.uptimeMillis();
-        int alive = findRunningGuestPid();
-        if (alive <= 0) {
-            App.log("cleanStale: no guest process, skip");
+        boolean alive = false;
+        try { alive = VActivityManager.get().isAppRunning(pkg, userId, false); } catch (Throwable ignored) { }
+        if (!alive) {
+            App.log("cleanStale: " + pkg + "@" + userId + " not running, skip");
             return;
         }
-        App.log("cleanStale: kill guest pid=" + alive);
-        try { VActivityManager.get().killAppByPkg(pkg, 0); } catch (Throwable t) { App.log("kill user0 failed", t); }
-        if (!waitGuestGone(4000)) {
+        App.log("cleanStale: kill " + pkg + "@" + userId);
+        try { VActivityManager.get().killAppByPkg(pkg, userId); } catch (Throwable t) { App.log("kill failed", t); }
+        if (!waitUserAppGone(pkg, userId, 4000)) {
             App.log("cleanStale: still alive after 4s, second kill");
-            try { VActivityManager.get().killAppByPkg(pkg, 0); } catch (Throwable t) { App.log("kill user0 retry failed", t); }
-            if (!waitGuestGone(2000)) {
+            try { VActivityManager.get().killAppByPkg(pkg, userId); } catch (Throwable t) { App.log("kill retry failed", t); }
+            if (!waitUserAppGone(pkg, userId, 2000)) {
                 App.log("cleanStale: still alive, force proceed anyway");
             }
         }
         App.log("cleanStale done in " + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+    }
+
+    /** 等某个分身的进程真正消失（只针对 pkg@userId 这一个分身，不误伤其它分身） */
+    private boolean waitUserAppGone(String pkg, int userId, long timeoutMs) {
+        long t0 = android.os.SystemClock.uptimeMillis();
+        while (android.os.SystemClock.uptimeMillis() - t0 < timeoutMs) {
+            try { if (!VActivityManager.get().isAppRunning(pkg, userId, false)) return true; }
+            catch (Throwable ignored) { return true; }
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { }
+        }
+        try { return !VActivityManager.get().isAppRunning(pkg, userId, false); } catch (Throwable ignored) { return true; }
     }
 
     /** 轮询直到分身进程消失；返回 true=已消失 */
@@ -1205,16 +1454,16 @@ public class LauncherActivity extends Activity {
     }
 
     private int launchUserDirect(int userId, String pkg) {
-        // 极速内核：user0 且组件已缓存时直接按 ComponentName 拉起，省掉一次包解析
-        if (userId == 0) {
+        // 极速内核：组件已缓存时直接按 ComponentName 拉起（任意分身 userId 通用），省掉一次包解析
+        {
             String cached = FastCore.cachedComponent(this, pkg);
             if (cached != null && !cached.isEmpty() && android.content.ComponentName.unflattenFromString(cached) != null) {
                 Intent fast = new Intent(Intent.ACTION_MAIN);
                 fast.addCategory(Intent.CATEGORY_LAUNCHER);
                 fast.setComponent(android.content.ComponentName.unflattenFromString(cached));
                 fast.setFlags(0x10000000);
-                int fr = VActivityManager.get().startActivity(fast, 0);
-                App.log("launchUserDirect: 命中缓存组件 " + cached + " ret=" + fr);
+                int fr = VActivityManager.get().startActivity(fast, userId);
+                App.log("launchUserDirect: 命中缓存组件 " + cached + " user=" + userId + " ret=" + fr);
                 return fr;
             }
         }
@@ -1286,17 +1535,18 @@ public class LauncherActivity extends Activity {
         setLaunchButtonEnabled(false);
 
         final String pkg = selectedPkg;
+        final int userId = selectedUserId;
         final long tClick = android.os.SystemClock.uptimeMillis();
-        App.log("=== launchDual begin pkg=" + pkg + " force=" + force + " gen=" + gen + " fast="
-                + FastCore.fastMode(this) + " (SINGLE USER0 ONLY) ===");
+        App.log("=== launchDual begin pkg=" + pkg + "@" + userId + " force=" + force + " gen=" + gen + " fast="
+                + FastCore.fastMode(this) + " ===");
         // 先切到「启动中」界面，日志从这里开始滚
         showLaunchOverlay();
 
         // 只在「双开用户空间(user0)」里判断：目标 App 在我们自己的 VA 里有没有在跑。
         // 不再用 root killall -9 全局查杀，否则实体机上的同名进程会被一起干掉。
-        boolean already = isSelectedAppRunning(pkg);
+        boolean already = isSelectedAppRunning(pkg, userId);
         if (!force && already) {
-            App.log("launchDual: " + pkg + " already running in user0 -> ask restart");
+            App.log("launchDual: " + pkg + " already running in user" + userId + " -> ask restart");
             launchInFlight.set(false);
             hideLaunchOverlay();
             runOnUiThread(() -> {
@@ -1433,7 +1683,7 @@ public class LauncherActivity extends Activity {
                         setLaunchStatus("已启动（未加载库）",
                                 "库导致崩溃，已纯净启动。检查库本身后再试。", false);
                     } else {
-                        toastOnce("已启动 1 个分身 (user0)");
+                        toastOnce("已启动 " + selectedLabel + " (user" + userId + ")");
                         setLaunchStatus("已启动", "正在进入 " + (selectedLabel == null ? fpkg : selectedLabel) + " …", false);
                     }
                     updateUI();
@@ -1451,14 +1701,14 @@ public class LauncherActivity extends Activity {
     }
 
     /** 单次尝试：确认引擎 -> 清理旧克隆 -> 免拷贝安装 -> 清理残留进程 -> 拉起 */
-    private void applyVirtualStorage(String pkg) {
+    private void applyVirtualStorage(String pkg, int userId) {
         try {
             boolean on = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("vs_enabled", true);
             if (!on) {
                 App.log("VS: vs_enabled=false, skip (VA default android_data redirect)");
                 return;
             }
-            String root = ExtRoot.prepare(this, pkg);
+            String root = ExtRoot.prepare(this, pkg, userId);
             ExtRoot.sweepDupAsync(root);
             App.log("VS root mode=" + (ExtRoot.isCustom(this) ? "custom"
                     : (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("ext_media_dir", false)
@@ -1481,12 +1731,12 @@ public class LauncherActivity extends Activity {
             }
             com.lody.virtual.client.ipc.VirtualStorageManager vsm =
                     com.lody.virtual.client.ipc.VirtualStorageManager.get();
-            vsm.setVirtualStorage(pkg, 0, root);
-            vsm.setVirtualStorageState(pkg, 0, true);
-            String got = vsm.getVirtualStorage(pkg, 0);
-            boolean vsOn = vsm.isVirtualStorageEnable(pkg, 0);
-            App.log("VS enabled? " + vsOn + " path=" + got);
-            InjectLog.w(this, "VS pkg=" + pkg + " on=" + vsOn + " root=" + got);
+            vsm.setVirtualStorage(pkg, userId, root);
+            vsm.setVirtualStorageState(pkg, userId, true);
+            String got = vsm.getVirtualStorage(pkg, userId);
+            boolean vsOn = vsm.isVirtualStorageEnable(pkg, userId);
+            App.log("VS enabled? " + vsOn + " uid=" + userId + " path=" + got);
+            InjectLog.w(this, "VS pkg=" + pkg + "@" + userId + " on=" + vsOn + " root=" + got);
         } catch (Throwable t) {
             App.log("VS setup failed", t);
             InjectLog.w(this, "VS setup failed: " + t);
@@ -1499,13 +1749,12 @@ public class LauncherActivity extends Activity {
      * 标记已预准备 → 把 guest 进程槽（:pN）提前拉起来（FastCore.prewarmSlot）。
      * 全部成功后，点击「启动双开」的路径里就只剩一次 startActivity。
      */
-    private boolean prepareFast(String pkg) {
+    private boolean prepareFast(String pkg, int userId) {
         if (pkg == null || pkg.isEmpty() || !FastCore.fastMode(this)) return false;
         long t0 = android.os.SystemClock.uptimeMillis();
-        App.log("FastCore.prepare begin pkg=" + pkg);
+        App.log("FastCore.prepare begin pkg=" + pkg + "@" + userId);
         try {
             if (!ensureEngineReady()) { App.log("FastCore.prepare: 引擎未就绪，放弃本次预准备"); return false; }
-            removeSecondUserLeftovers(pkg);
             boolean installed = VirtualCore.get().isAppInstalled(pkg);
             boolean dynamic = false;
             if (installed) {
@@ -1523,6 +1772,15 @@ public class LauncherActivity extends Activity {
                 App.log("FastCore.prepare: install status=" + (res == null ? "null" : res.status));
                 if (res == null || res.status != VAppInstallerResult.STATUS_SUCCESS) return false;
             }
+            // 该分身（userId）必须已经安装了此包；没有就补装一次
+            boolean installedAsUser = false;
+            try { installedAsUser = VirtualCore.get().isAppInstalledAsUser(userId, pkg); } catch (Throwable ignored) { }
+            if (!installedAsUser) {
+                boolean ok = false;
+                try { ok = VirtualCore.get().installPackageAsUser(userId, pkg); } catch (Throwable t) { App.log("installPackageAsUser failed", t); }
+                App.log("FastCore.prepare: installPackageAsUser(" + userId + "," + pkg + ")=" + ok);
+                if (!ok) { App.log("FastCore.prepare: 该分身未安装此包"); return false; }
+            }
             String comp = FastCore.resolveAndCache(this, pkg);
             if (comp == null) { App.log("FastCore.prepare: 解析不到启动组件"); return false; }
             LspHooks.prepare(this, pkg);
@@ -1535,52 +1793,54 @@ public class LauncherActivity extends Activity {
                 }
             } catch (Throwable ignored) { }
             if (!skipInjectThisLaunch) prepareInjectBeforeLaunch();
-            applyVlocBeforeLaunch(pkg);
-            applyVirtualStorage(pkg);
-            FastCore.markPrepared(this, pkg);
-            // 槽位预热放最后：前面全 OK 再把 guest 进程（:pN）提前拉起来（元萝卜的“后台保活”）
-            FastCore.prewarmSlot(this, pkg);
-            App.log("FastCore.prepare done pkg=" + pkg + " 用时="
+            applyVlocBeforeLaunch(pkg, userId);
+            applyVirtualStorage(pkg, userId);
+            FastCore.markPrepared(this, pkg, userId);
+            // 槽位预热放最后：前面全 OK 再把该分身的 guest 进程（:pN）提前拉起来（元萝卜的“后台保活”）
+            FastCore.prewarmSlot(this, pkg, userId);
+            App.log("FastCore.prepare done pkg=" + pkg + "@" + userId + " 用时="
                     + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
             return true;
         } catch (Throwable t) {
-            App.log("FastCore.prepare FAILED pkg=" + pkg, t);
+            App.log("FastCore.prepare FAILED pkg=" + pkg + "@" + userId, t);
             return false;
         }
     }
 
-    /** 配置变化（换 App / 换库 / 开关 / 改目录 / 改定位）后：作废预准备并在后台重新做一遍 */
+    /** 配置变化（换库 / 开关 / 改目录 / 改定位）后：作废当前分身的预准备并在后台重新做一遍 */
     private void rePrepareFastAsync() {
         final String pkg = selectedPkg;
-        if (pkg == null || !FastCore.fastMode(this)) return;
-        FastCore.invalidate(this, pkg);
+        final int userId = selectedUserId;
+        if (selectedCloneId < 0 || pkg == null || !FastCore.fastMode(this)) return;
+        FastCore.invalidate(this, pkg, userId);
         prepareFastAsync();
     }
 
     /** 后台重新做一遍预准备（不作废 prepared 标记，避免准备期间点击掉回旧流程） */
     private void prepareFastAsync() {
         final String pkg = selectedPkg;
-        if (pkg == null || !FastCore.fastMode(this)) return;
-        Thread t = new Thread(() -> prepareFast(pkg), "fastcore-reprepare");
+        final int userId = selectedUserId;
+        if (selectedCloneId < 0 || pkg == null || !FastCore.fastMode(this)) return;
+        Thread t = new Thread(() -> prepareFast(pkg, userId), "fastcore-reprepare");
         t.setDaemon(true);
         t.start();
     }
 
     private boolean launchOnce(int gen, int attempt) {
+        final String pkg = selectedPkg;
+        final int userId = selectedUserId;
         // 元萝卜式极速路径：所有重活（安装/存储/注入/定位/槽位预热）已在点击前做完，
         // 点击这里只剩一次 VActivityManager.startActivity —— 和元萝卜「点一下 → 直接
         // startActivity(STUB)」一致，不做任何阻塞/等待/现场准备。
-        if (attempt == 1 && FastCore.fastMode(this) && FastCore.isPrepared(this, selectedPkg)) {
+        if (attempt == 1 && FastCore.fastMode(this) && FastCore.isPrepared(this, pkg, userId)) {
             long t0 = android.os.SystemClock.uptimeMillis();
-            int r = FastCore.start(this, selectedPkg);
-            App.log("FastCore: 已预热直启 pkg=" + selectedPkg + " ret=" + r + " 耗时="
+            int r = FastCore.start(this, pkg, userId);
+            App.log("FastCore: 已预热直启 pkg=" + pkg + "@" + userId + " ret=" + r + " 耗时="
                     + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
             return r == 0;
         }
         try {
-            String pkg = selectedPkg;
-            App.log("VA user count=" + VUserManager.get().getUserCount() + " (only user0 is used)");
-            removeSecondUserLeftovers(pkg);
+            App.log("VA user count=" + VUserManager.get().getUserCount() + " launching pkg=" + pkg + "@" + userId);
 
             String apkPath = resolveApkPath(pkg);
             App.log("apkPath=" + apkPath);
@@ -1614,7 +1874,21 @@ public class LauncherActivity extends Activity {
                     return false;
                 }
             } else {
-                App.log("already installed in VA as dynamic (no copy), single clone kept");
+                App.log("already installed in VA as dynamic (no copy)");
+            }
+
+            // 该分身（userId）必须安装了此包；没有就补装（多开时新建的 VA 用户）
+            boolean installedAsUser = false;
+            try { installedAsUser = VirtualCore.get().isAppInstalledAsUser(userId, pkg); } catch (Throwable ignored) { }
+            if (!installedAsUser) {
+                boolean okAsUser = false;
+                try { okAsUser = VirtualCore.get().installPackageAsUser(userId, pkg); }
+                catch (Throwable t) { App.log("installPackageAsUser failed", t); }
+                App.log("installPackageAsUser(" + userId + "," + pkg + ")=" + okAsUser);
+                if (!okAsUser) {
+                    runOnUiThread(() -> toastOnce("分身 user" + userId + " 安装失败，看 log.txt"));
+                    return false;
+                }
             }
 
             // LSP 总开关关闭时不再自动打开，尊重用户在启动页的选择
@@ -1637,18 +1911,18 @@ public class LauncherActivity extends Activity {
 
             // 注入库：必须在 guest 进程创建之前把 flag/temp.so 备好，否则 guest 的 2s 检查点看不到
             if (!skipInjectThisLaunch) prepareInjectBeforeLaunch();
-            // 虚拟定位：总开关开着且有坐标就下发，否则确保关闭
-            applyVlocBeforeLaunch(pkg);
+            // 虚拟定位：总开关开着且有坐标就下发（按该分身 userId 下发），否则确保关闭
+            applyVlocBeforeLaunch(pkg, userId);
 
-            cleanStale(pkg);
+            cleanStale(pkg, userId);
             if (launchGen != gen) { App.log("launchOnce: cancelled before start"); return false; }
 
             // 外部存储：用 VA 自带的 NativeEngine 目录重定向（不建软链接），
-            // 把 guest 看到的 /storage/emulated/0 整体映射到宿主自有目录
-            applyVirtualStorage(pkg);
+            // 把该分身 guest 看到的 /storage/emulated/0 整体映射到它专属的 Android_va/<userId>
+            applyVirtualStorage(pkg, userId);
 
-            int r = launchUserDirect(0, pkg);
-            App.log("launch result: user0=" + (r == 0) + " ret=" + r + " (user1 NEVER launched)");
+            int r = launchUserDirect(userId, pkg);
+            App.log("launch result: user" + userId + "=" + (r == 0) + " ret=" + r);
             return r == 0;
         } catch (Throwable t) {
             App.log("launchOnce FAILED", t);
@@ -1661,24 +1935,25 @@ public class LauncherActivity extends Activity {
     private void askRestartRunning(final int pidHint) {
         if (isFinishing() || isDestroyed() || restartDialogShown) return;
         restartDialogShown = true;
-        final String who = (selectedLabel != null ? selectedLabel : selectedPkg);
+        final String who = displayNameOfSelected();
         final String pkg = selectedPkg;
-        int guestPid = pidHint > 0 ? pidHint : findRunningGuestPid();
-        final String pidText = guestPid > 0 ? ("pid=" + guestPid) : ("user0 内");
+        final int userId = selectedUserId;
+        int guestPid = pidHint > 0 ? pidHint : -1;
+        final String pidText = guestPid > 0 ? ("pid=" + guestPid) : ("user" + userId + " 内");
         try {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("分身已经在运行")
                     .setMessage("「" + who + "」的分身进程正在 " + pidText + " 运行。\n\n"
                             + "是否杀掉当前正在运行的这个分身，然后重新启动？\n"
-                            + "（只处理双开空间里的这一个，不会碰实体机上的同名 App）")
+                            + "（只处理这个分身，不会影响其它分身，也不会碰实体机上的同名 App）")
                     .setPositiveButton("杀掉并重启", (d, w) -> {
                         restartDialogShown = false;
-                        App.log("askRestartRunning: confirmed -> kill user0 " + pkg + " & relaunch");
+                        App.log("askRestartRunning: confirmed -> kill " + pkg + "@" + userId + " & relaunch");
                         try {
-                            VActivityManager.get().killAppByPkg(pkg, 0);
+                            VActivityManager.get().killAppByPkg(pkg, userId);
                         } catch (Throwable t) { App.log("askRestartRunning kill failed", t); }
                         new Thread(() -> {
-                            waitGuestGone(4000);
+                            waitUserAppGone(pkg, userId, 4000);
                             runOnUiThread(() -> launchDual(true));
                         }, "kill-then-relaunch").start();
                     })
@@ -1694,15 +1969,15 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** 目标 App 在 VA 的 user0 里到底有没有在跑（模块界面等其他 guest 不算） */
-    private boolean isSelectedAppRunning(String pkg) {
+    /** 目标 App 在这个分身（userId）里到底有没有在跑（别的分身/模块界面不算） */
+    private boolean isSelectedAppRunning(String pkg, int userId) {
         try {
-            boolean r = VActivityManager.get().isAppRunning(pkg, 0, false);
-            App.log("isAppRunning(" + pkg + ",0)=" + r);
+            boolean r = VActivityManager.get().isAppRunning(pkg, userId, false);
+            App.log("isAppRunning(" + pkg + "," + userId + ")=" + r);
             return r;
         } catch (Throwable t) {
-            App.log("isAppRunning query failed, assume running", t);
-            return true;   // 查不了就保持老行为（宁可多问一次）
+            App.log("isAppRunning query failed, assume not running", t);
+            return false;
         }
     }
 
@@ -1751,17 +2026,6 @@ public class LauncherActivity extends Activity {
         finally { if (in != null) try { in.close(); } catch (Throwable ignored) { } }
     }
 
-    /** 清掉历史遗留的 user1 克隆，保证以后永远只有一份分身数据 */
-    private void removeSecondUserLeftovers(String pkg) {
-        try {
-            VActivityManager.get().killAppByPkg(pkg, 1);
-            App.log("killAppByPkg(pkg,1) leftover done");
-        } catch (Throwable t) { App.log("kill user1 leftover skipped", t); }
-        try {
-            boolean r = VirtualCore.get().uninstallPackageAsUser(pkg, 1);
-            App.log("uninstallPackageAsUser(1," + pkg + ")=" + r + " (no second clone)");
-        } catch (Throwable t) { App.log("uninstall user1 skipped", t); }
-    }
 
     /** 主通道：系统 PackageManager（宿主进程未 hook）直接给 sourceDir */
     private String resolveApkPath(String pkg) {

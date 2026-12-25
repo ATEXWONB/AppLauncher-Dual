@@ -47,7 +47,7 @@ public final class FastCore {
 
     /** 由 LauncherActivity 提供的“完整预准备”实现（安装/存储/注入/定位/槽位预热等） */
     public interface Preparer {
-        boolean prepare(String pkg);
+        boolean prepare(String pkg, int userId);
     }
 
     private static volatile boolean warmed = false;
@@ -75,23 +75,27 @@ public final class FastCore {
         App.log("FastCore: fast_launch=" + on);
     }
 
-    // ===== 预准备状态（按包名） =====
+    // ===== 预准备状态（按 包名 + 分身 userId 分别记录） =====
 
-    public static boolean isPrepared(Context ctx, String pkg) {
+    private static String keyOf(String pkg, int userId) {
+        return KEY_PREPARED_AT + pkg + "@" + userId;
+    }
+
+    public static boolean isPrepared(Context ctx, String pkg, int userId) {
         if (pkg == null) return false;
-        try { return prefs(ctx).getLong(KEY_PREPARED_AT + pkg, 0) > 0; } catch (Throwable t) { return false; }
+        try { return prefs(ctx).getLong(keyOf(pkg, userId), 0) > 0; } catch (Throwable t) { return false; }
     }
 
-    public static void markPrepared(Context ctx, String pkg) {
+    public static void markPrepared(Context ctx, String pkg, int userId) {
         if (pkg == null) return;
-        prefs(ctx).edit().putLong(KEY_PREPARED_AT + pkg, SystemClock.uptimeMillis()).apply();
+        prefs(ctx).edit().putLong(keyOf(pkg, userId), SystemClock.uptimeMillis()).apply();
     }
 
-    /** 配置变了（换 App / 换库 / 开关 LSP / 改延迟 / 改数据目录 / 改定位）→ 预准备作废，等下次重新 prepare */
-    public static void invalidate(Context ctx, String pkg) {
+    /** 配置变了（换库 / 开关 LSP / 改延迟 / 改数据目录 / 改定位）→ 该分身预准备作废，等下次重新 prepare */
+    public static void invalidate(Context ctx, String pkg, int userId) {
         if (pkg == null) return;
-        try { prefs(ctx).edit().remove(KEY_PREPARED_AT + pkg).apply(); } catch (Throwable ignored) { }
-        App.log("FastCore: 预准备作废 pkg=" + pkg);
+        try { prefs(ctx).edit().remove(keyOf(pkg, userId)).apply(); } catch (Throwable ignored) { }
+        App.log("FastCore: 预准备作废 pkg=" + pkg + " userId=" + userId);
     }
 
     public static boolean slotWarm() { return slotWarm; }
@@ -121,12 +125,16 @@ public final class FastCore {
                     prefs(c).getString("saved_package", "")));
             // 引擎起来后做完整预准备（安装/存储/注入/定位 + 槽位预热）。失败不影响旧流程。
             String pkg = null;
-            try { pkg = prefs(c).getString("saved_package", null); } catch (Throwable ignored) { }
+            int uid = 0;
+            try {
+                pkg = prefs(c).getString("saved_package", null);
+                uid = prefs(c).getInt("saved_user_id", 0);
+            } catch (Throwable ignored) { }
             Preparer p = preparer;
-            if (p != null && pkg != null && !pkg.isEmpty() && engineReady && !isPrepared(c, pkg)) {
-                try { p.prepare(pkg); } catch (Throwable e) { App.log("FastCore 预准备异常", e); }
-            } else if (pkg != null && isPrepared(c, pkg)) {
-                App.log("FastCore: " + pkg + " 已预准备，跳过重复 prepare");
+            if (p != null && pkg != null && !pkg.isEmpty() && engineReady && !isPrepared(c, pkg, uid)) {
+                try { p.prepare(pkg, uid); } catch (Throwable e) { App.log("FastCore 预准备异常", e); }
+            } else if (pkg != null && isPrepared(c, pkg, uid)) {
+                App.log("FastCore: " + pkg + "@" + uid + " 已预准备，跳过重复 prepare");
             }
         }, "fastcore-warm");
         t.setDaemon(true);
@@ -174,22 +182,23 @@ public final class FastCore {
      * attach 回服务端。和正常冷启动走的是同一条路，只是这里不启动任何 Activity、不显示界面。
      * 之后点击 startActivity 时 ProcessRecord 已存在且 client 已 attach，省掉 fork + VA 客户端初始化。
      */
-    public static boolean prewarmSlot(Context ctx, String pkg) {
+    public static boolean prewarmSlot(Context ctx, String pkg, int userId) {
         long t0 = SystemClock.uptimeMillis();
         try {
-            ApplicationInfo ai = VPackageManager.get().getApplicationInfo(pkg, 0, 0);
+            ApplicationInfo ai = VPackageManager.get().getApplicationInfo(pkg, 0, userId);
             String processName = (ai != null && ai.processName != null && !ai.processName.isEmpty())
                     ? ai.processName : pkg;
-            ClientConfig cfg = VActivityManager.get().initProcess(pkg, processName, 0);
+            // 第 3 个参数就是 VA 的 userId：同一个包不同分身 → 各自独立的 guest 进程（不同 :pN 槽）
+            ClientConfig cfg = VActivityManager.get().initProcess(pkg, processName, userId);
             slotWarm = cfg != null;
             warmPkg = pkg;
-            App.log("FastCore: 槽位预热 " + pkg + " process=" + processName
+            App.log("FastCore: 槽位预热 " + pkg + "@" + userId + " process=" + processName
                     + " vpid=" + (cfg == null ? "null" : String.valueOf(cfg.vpid))
                     + " ok=" + (cfg != null) + " 用时=" + (SystemClock.uptimeMillis() - t0) + "ms");
             return cfg != null;
         } catch (Throwable t) {
             slotWarm = false;
-            App.log("FastCore: 槽位预热失败 " + pkg, t);
+            App.log("FastCore: 槽位预热失败 " + pkg + "@" + userId, t);
             return false;
         }
     }
@@ -198,7 +207,7 @@ public final class FastCore {
      * 点击瞬间只做这一步：缓存的 ComponentName 拼 Intent → VActivityManager.startActivity。
      * 不再做任何安装/解析/建目录/等待。返回 VActivityManager 的 ret（0=成功）。
      */
-    public static int start(Context ctx, String pkg) {
+    public static int start(Context ctx, String pkg, int userId) {
         long t0 = SystemClock.uptimeMillis();
         String comp = cachedComponent(ctx, pkg);
         if (comp == null || comp.isEmpty()) comp = resolveAndCache(ctx, pkg);
@@ -217,13 +226,13 @@ public final class FastCore {
         i.setFlags(0x10000000);
         int r;
         try {
-            r = VActivityManager.get().startActivity(i, 0);
+            r = VActivityManager.get().startActivity(i, userId);
         } catch (Throwable t) {
             App.log("FastCore: startActivity 异常 " + pkg, t);
             return -1;
         }
         long ms = SystemClock.uptimeMillis() - t0;
-        lastStartInfo = "pkg=" + pkg + " comp=" + comp + " ret=" + r + " slotWarm=" + slotWarm
+        lastStartInfo = "pkg=" + pkg + "@" + userId + " comp=" + comp + " ret=" + r + " slotWarm=" + slotWarm
                 + " 内核耗时=" + ms + "ms";
         App.log("FastCore: 拉起 " + lastStartInfo);
         return r;
