@@ -92,7 +92,7 @@ public final class McpTools {
                     props2("id", "integer", "分身 id", "userId", "integer", "VA userId", "inject", "boolean", "是否加载动态库", "lsp", "boolean", "是否加载 LSP 模块", "vloc", "boolean", "是否模拟定位"),
                     none()));
             arr.put(tool("clone_add", "添加 N 个新分身（等同于：点「+ 添加应用」→ 选应用 → 滑块选数量 → 确定）。每个分身是独立 VA 用户、数据隔离。",
-                    props2("pkg", "string", "应用包名", "label", "string", "应用名称（可省）", "count", "integer", "创建数量 1~100，默认 1"),
+                    props2("pkg", "string", "应用包名", "label", "string", "应用名称（可省）", "count", "integer", "创建数量 1~999，默认 1；同一个 App 已有分身总数 + count 超过 999 时返回错误"),
                     req("pkg")));
             arr.put(tool("clone_delete", "删除某个分身（等同于长按分身→删除：杀该分身进程、卸载该用户下的包、清空其隔离数据）。",
                     props2("id", "integer", "分身 id", "userId", "integer", "VA userId"),
@@ -649,7 +649,12 @@ public final class McpTools {
     private static JSONObject cloneAdd(JSONObject a, final Context ctx) throws Exception {
         final String pkg = a.optString("pkg", "");
         if (pkg.isEmpty()) return err("需要 pkg");
-        final int count = Math.max(1, Math.min(100, a.optInt("count", 1)));
+        final int count = Math.max(1, Math.min(CloneStore.MAX_PER_PKG, a.optInt("count", 1)));
+        final int existing = CloneStore.countForPkg(ctx, pkg);
+        if (existing + count > CloneStore.MAX_PER_PKG) {
+            return err("超出999上限：该应用已有 " + existing + " 个分身，最多还能再创建 "
+                    + Math.max(0, CloneStore.MAX_PER_PKG - existing) + " 个");
+        }
         String label = a.optString("label", "");
         if (label.isEmpty()) {
             try {

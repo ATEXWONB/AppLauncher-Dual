@@ -182,9 +182,31 @@ public final class FastCore {
      * attach 回服务端。和正常冷启动走的是同一条路，只是这里不启动任何 Activity、不显示界面。
      * 之后点击 startActivity 时 ProcessRecord 已存在且 client 已 attach，省掉 fork + VA 客户端初始化。
      */
+    /**
+     * 在拉起 guest 进程之前，把「即将进入 guest 的包名」写到宿主 files/shadowhook_guest_pkg。
+     * 字节系 App（抖音等）自带 libshadowhook.so，宿主自带 shim（app/libs/.../libshadowhook.so）
+     * 会在 guest 进程里读取本文件：命中字节系包名时不初始化宿主的 shadowhook，避免两份
+     * shadowhook 同时 inline hook linker 的 soinfo::call_constructors 造成无限递归 SIGSEGV。
+     */
+    public static void markGuestPkg(Context ctx, String pkg) {
+        if (ctx == null || pkg == null || pkg.isEmpty()) return;
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "shadowhook_guest_pkg");
+            java.io.File tmp = new java.io.File(ctx.getFilesDir(), "shadowhook_guest_pkg.tmp");
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(tmp);
+            fo.write(pkg.getBytes("UTF-8"));
+            fo.getFD().sync();
+            fo.close();
+            tmp.renameTo(f);
+        } catch (Throwable t) {
+            App.log("FastCore.markGuestPkg failed pkg=" + pkg, t);
+        }
+    }
+
     public static boolean prewarmSlot(Context ctx, String pkg, int userId) {
         long t0 = SystemClock.uptimeMillis();
         try {
+            markGuestPkg(ctx, pkg);
             ApplicationInfo ai = VPackageManager.get().getApplicationInfo(pkg, 0, userId);
             String processName = (ai != null && ai.processName != null && !ai.processName.isEmpty())
                     ? ai.processName : pkg;
@@ -209,6 +231,7 @@ public final class FastCore {
      */
     public static int start(Context ctx, String pkg, int userId) {
         long t0 = SystemClock.uptimeMillis();
+        markGuestPkg(ctx, pkg);
         String comp = cachedComponent(ctx, pkg);
         if (comp == null || comp.isEmpty()) comp = resolveAndCache(ctx, pkg);
         if (comp == null || comp.isEmpty()) {

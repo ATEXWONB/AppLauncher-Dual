@@ -198,6 +198,30 @@ public final class ExtStorageHook {
             Log.w(TAG, "hook getExternalStorageDirectory failed", t);
         }
         try {
+            // 抖音等 App 的后台线程会调 Environment.isExternalStorageEmulated()：
+            // 我们已把 getExternalStorageDirectory() 改写成虚拟卡根（sRoot），Android 16 上
+            // 框架拿这个路径去 StorageManager 卷列表里找不到设备会抛 IllegalArgumentException
+            // "Failed to find storage device at ..."，直接把线程崩掉。这里固定按“已模拟”返回。
+            XposedBridge.hookAllMethods(env, "isExternalStorageEmulated", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    param.setResult(Boolean.TRUE);
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "hook isExternalStorageEmulated failed", t);
+        }
+        try {
+            XposedBridge.hookAllMethods(env, "isExternalStorageRemovable", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    param.setResult(Boolean.FALSE);
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "hook isExternalStorageRemovable failed", t);
+        }
+        try {
             XposedBridge.hookAllMethods(env, "getExternalStoragePublicDirectory",
                     new XC_MethodHook() {
                         @Override

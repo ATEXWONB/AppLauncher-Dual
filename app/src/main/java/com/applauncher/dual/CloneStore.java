@@ -26,9 +26,12 @@ import java.util.Set;
  *   /data/user/<uid>/<pkg>          （VA 内部 Android/data、shared_prefs、databases…）
  *   Android_va/<uid>/               （外部存储虚拟根，见 ExtRoot）
  *   VA VirtualLocation 也按 userId 分开存
- * 同一个包可以有 1~100 个分身，各占一个 userId，各自独立启动（不同 :pN 槽位）。
+ * 同一个包最多可以创建 1~999 个分身（MAX_PER_PKG），各占一个 userId，各自独立启动（不同 :pN 槽位）。
  */
 public final class CloneStore {
+
+    /** 同一个 App 最多允许的分身总数（超过则拒绝添加，提示“超出999上限”） */
+    public static final int MAX_PER_PKG = 999;
 
     private static final String SP = "clone_store";
     private static final String KEY_LIST = "clones_json";
@@ -171,7 +174,17 @@ public final class CloneStore {
         CreateResult r = new CreateResult();
         if (pkg == null || pkg.isEmpty()) { r.error = "pkg empty"; return r; }
         if (count < 1) count = 1;
-        if (count > 100) count = 100;
+        int existing = countForPkg(c, pkg);
+        if (existing >= MAX_PER_PKG) {
+            r.error = "超出999上限：该应用已有 " + existing + " 个分身，无法继续添加";
+            return r;
+        }
+        if (existing + count > MAX_PER_PKG) {
+            r.error = "超出999上限：该应用已有 " + existing + " 个分身，最多还能再创建 "
+                    + (MAX_PER_PKG - existing) + " 个（本次选择了 " + count + " 个）";
+            return r;
+        }
+        if (count > MAX_PER_PKG) count = MAX_PER_PKG;
         try {
             // 保证基础包已安装到 VA（user0）
             boolean installed = VirtualCore.get().isAppInstalled(pkg);
@@ -228,7 +241,7 @@ public final class CloneStore {
                 all.add(cl);
                 r.added.add(cl);
                 made++;
-                // 每成功一个就落盘一次，最大 100 个中途被杀也不丢
+                // 每成功一个就落盘一次，最多 999 个中途被杀也不丢
                 saveLocked(c, all);
                 sp(c).edit().putInt(KEY_NEXT_ID, nextId).commit();
                 App.log("CloneStore: created id=" + cl.id + " pkg=" + pkg + " userId=" + uid

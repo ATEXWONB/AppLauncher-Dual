@@ -418,8 +418,20 @@ public class LauncherActivity extends Activity {
         try { renderCloneGrid(); } catch (Throwable ignored) { }
     }
 
-    /** 选完 App 后弹出：创建多少个分身（滑块 1~100，默认 1） */
+    /** 选完 App 后弹出：创建多少个分身（滑块 1~剩余名额，同一个 App 总数上限 999，默认 1） */
     private void showCreateCloneDialog(final String pkg, final String label, final String apkPath) {
+        final int existing = CloneStore.countForPkg(this, pkg);
+        final int remain = CloneStore.MAX_PER_PKG - existing;
+        if (remain <= 0) {
+            App.log("showCreateCloneDialog: pkg=" + pkg + " existing=" + existing + " -> 超出999上限");
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("超出999上限")
+                    .setMessage("「" + (label == null ? pkg : label) + "」已有 " + existing
+                            + " 个分身，已达到同一个 App 最多 " + CloneStore.MAX_PER_PKG + " 个的上限，无法继续添加。")
+                    .setPositiveButton("知道了", null).show();
+            toastOnce("超出999上限，无法继续添加");
+            return;
+        }
         final android.app.Dialog dlg = new android.app.Dialog(this);
         dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         dlg.setContentView(R.layout.dialog_clone_count);
@@ -434,13 +446,13 @@ public class LauncherActivity extends Activity {
         final TextView tvCount = dlg.findViewById(R.id.tv_dlg_count);
         SeekBar sb = dlg.findViewById(R.id.sb_count);
         tvApp.setText((label == null ? pkg : label) + " · " + pkg
-                + "（已有 " + CloneStore.countForPkg(this, pkg) + " 个分身）");
-        sb.setMax(99);
+                + "（已有 " + existing + " 个分身，还可创建 " + remain + " 个）");
+        sb.setMax(Math.max(0, remain - 1));
         sb.setProgress(0);
-        tvCount.setText("1 个");
+        tvCount.setText("1 个（上限 999）");
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                tvCount.setText((progress + 1) + " 个");
+                tvCount.setText((progress + 1) + " 个（上限 999）");
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) { }
             @Override public void onStopTrackingTouch(SeekBar seekBar) { }
@@ -449,6 +461,17 @@ public class LauncherActivity extends Activity {
         dlg.findViewById(R.id.btn_dlg_ok).setOnClickListener(v -> {
             int count = sb.getProgress() + 1;
             dlg.dismiss();
+            if (existing + count > CloneStore.MAX_PER_PKG) {
+                App.log("showCreateCloneDialog: existing=" + existing + " count=" + count + " -> 超出999上限");
+                new android.app.AlertDialog.Builder(LauncherActivity.this)
+                        .setTitle("超出999上限")
+                        .setMessage("「" + (label == null ? pkg : label) + "」已有 " + existing
+                                + " 个分身，本次选择 " + count + " 个，总数将超过 "
+                                + CloneStore.MAX_PER_PKG + " 上限，无法添加。")
+                        .setPositiveButton("知道了", null).show();
+                toastOnce("超出999上限，无法继续添加");
+                return;
+            }
             createClonesAsync(pkg, label, apkPath, count);
         });
         dlg.show();
@@ -456,6 +479,18 @@ public class LauncherActivity extends Activity {
 
     /** 后台创建 N 个分身：每个分身 = 一个新 VA 用户 + installPackageAsUser，各自独立数据 */
     private void createClonesAsync(final String pkg, final String label, final String apkPath, final int count) {
+        int existing = CloneStore.countForPkg(this, pkg);
+        if (existing + count > CloneStore.MAX_PER_PKG) {
+            App.log("createClones blocked: pkg=" + pkg + " existing=" + existing + " want=" + count + " -> 超出999上限");
+            toastOnce("超出999上限，无法继续添加");
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("超出999上限")
+                    .setMessage("「" + (label == null ? pkg : label) + "」已有 " + existing
+                            + " 个分身，本次选择 " + count + " 个，超过同一个 App 最多 "
+                            + CloneStore.MAX_PER_PKG + " 个的上限，无法添加。")
+                    .setPositiveButton("知道了", null).show();
+            return;
+        }
         showBusy("正在创建 " + count + " 个分身…");
         new Thread(() -> {
             try {
@@ -475,7 +510,7 @@ public class LauncherActivity extends Activity {
                         new android.app.AlertDialog.Builder(LauncherActivity.this)
                                 .setTitle("创建分身失败")
                                 .setMessage(String.valueOf(r.error)
-                                        + "\n\n每个分身需要一个独立的 VA 用户（user0 是保底用户，最多 99 个新用户）。")
+                                        + "\n\n每个分身需要一个独立的 VA 用户（user0 是保底用户，同一个 App 最多 " + CloneStore.MAX_PER_PKG + " 个分身）。")
                                 .setPositiveButton("知道了", null).show();
                     }
                 });
@@ -2021,6 +2056,7 @@ public class LauncherActivity extends Activity {
     private boolean launchOnce(int gen, int attempt) {
         final String pkg = selectedPkg;
         final int userId = selectedUserId;
+        FastCore.markGuestPkg(this, pkg);
         // 元萝卜式极速路径：所有重活（安装/存储/注入/定位/槽位预热）已在点击前做完，
         // 点击这里只剩一次 VActivityManager.startActivity —— 和元萝卜「点一下 → 直接
         // startActivity(STUB)」一致，不做任何阻塞/等待/现场准备。

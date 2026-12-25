@@ -82,7 +82,7 @@
                 android:layout_marginTop="80dp"
                 android:gravity="center"
                 android:lineSpacingExtra="4dp"
-                android:text="还没有分身\n点击右上角「+ 添加应用」选择 App 并创建 1~100 个分身"
+                android:text="还没有分身\n点击右上角「+ 添加应用」选择 App 并创建 1~999 个分身"
                 android:textColor="#FF5F666F"
                 android:textSize="14sp" />
         </LinearLayout>
