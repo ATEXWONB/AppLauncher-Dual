@@ -56,12 +56,12 @@ public final class SoModule {
             return;
         }
 
-        // 总开关：LSP 模块加载关闭 => 动态库加载整体失效
-        boolean lspOn = true;
-        try { lspOn = p.getBoolean("lsp_enabled", true); } catch (Throwable ignored) { }
-        if (!lspOn) {
-            App.log("SoModule: lsp_enabled=false -> 不加载任何动态库");
-            InjectLog.w(host, "SoModule: LSP 总开关关闭，跳过动态库加载 pkg=" + pkg);
+        // 动态库开关：只看当前分身（VA userId）自己的 cfg_inject_<uid>，
+        // 与 lsp 模块开关彻底解耦——关掉动态库但开着 LSP，动态库不会再被加载。
+        final int uid = CloneCfg.currentUid();
+        if (!CloneCfg.guestInject(host)) {
+            App.log("SoModule: uid=" + uid + " inject=false -> 不加载任何动态库 pkg=" + pkg);
+            InjectLog.w(host, "SoModule: 分身 uid=" + uid + " 动态库开关关闭，跳过加载 pkg=" + pkg);
             return;
         }
         // 自动修复档案：这一级要求「不加载 native 库」时直接跳过（抖音这类有自家 inline hook 的应用需要）
@@ -88,7 +88,7 @@ public final class SoModule {
         sClaimed = true;
         sPkg = pkg;
         App.log("SoModule: 内置动态库模块接管 pid=" + android.os.Process.myPid()
-                + " pkg=" + pkg + " lsp=on");
+                + " uid=" + uid + " pkg=" + pkg + " inject=on");
         InjectLog.w(host, "SoModule: 内置模块接管 pid=" + android.os.Process.myPid() + " pkg=" + pkg);
 
         // 交给 SoBootstrap 在后台按设置（延迟/顺序/并发）加载

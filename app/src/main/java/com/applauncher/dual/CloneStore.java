@@ -40,6 +40,10 @@ public final class CloneStore {
         public String label;
         public int userId;
         public String apkPath;
+        /** 每个分身独立的启动配置 */
+        public boolean inject = true;
+        public boolean lsp = true;
+        public boolean vloc = true;
 
         public Clone() { }
         public Clone(int id, String pkg, String label, int userId, String apkPath) {
@@ -74,6 +78,9 @@ public final class CloneStore {
                 cl.label = o.optString("label", "");
                 cl.userId = o.optInt("userId", 0);
                 cl.apkPath = o.optString("apkPath", "");
+                cl.inject = o.optBoolean("inject", true);
+                cl.lsp = o.optBoolean("lsp", true);
+                cl.vloc = o.optBoolean("vloc", true);
                 if (!cl.pkg.isEmpty()) out.add(cl);
             }
         } catch (Throwable t) {
@@ -92,6 +99,9 @@ public final class CloneStore {
                 o.put("label", cl.label == null ? "" : cl.label);
                 o.put("userId", cl.userId);
                 o.put("apkPath", cl.apkPath == null ? "" : cl.apkPath);
+                o.put("inject", cl.inject);
+                o.put("lsp", cl.lsp);
+                o.put("vloc", cl.vloc);
                 arr.put(o);
             }
         } catch (Throwable t) {
@@ -120,6 +130,9 @@ public final class CloneStore {
                 o.put("label", cl.label == null ? "" : cl.label);
                 o.put("userId", cl.userId);
                 o.put("apkPath", cl.apkPath == null ? "" : cl.apkPath);
+                o.put("inject", cl.inject);
+                o.put("lsp", cl.lsp);
+                o.put("vloc", cl.vloc);
                 arr.put(o);
             }
         } catch (Throwable ignored) { }
@@ -232,6 +245,23 @@ public final class CloneStore {
             App.log("CloneStore: addClones partial " + made + "/" + count + " err=" + r.error);
         }
         return r;
+    }
+
+    /** 保存某个分身的独立启动配置（同时同步到 per-user 的 CloneCfg） */
+    public static synchronized void setCfg(Context c, int cloneId, boolean inject, boolean lsp, boolean vloc) {
+        List<Clone> all = list(c);
+        for (Clone cl : all) {
+            if (cl.id == cloneId) {
+                cl.inject = inject;
+                cl.lsp = lsp;
+                cl.vloc = vloc;
+                saveLocked(c, all);
+                CloneCfg.setAll(c, cl.userId, inject, lsp, vloc);
+                App.log("CloneStore.setCfg id=" + cloneId + " uid=" + cl.userId
+                        + " inject=" + inject + " lsp=" + lsp + " vloc=" + vloc);
+                return;
+            }
+        }
     }
 
     /** 删除一个分身：杀进程 → 卸载该用户 → 删用户（数据一起清）→ 移出清单 */

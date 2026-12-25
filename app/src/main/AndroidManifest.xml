@@ -95,6 +95,7 @@
         <activity
             android:name="com.applauncher.dual.LauncherAppListActivity"
             android:exported="false"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
             android:theme="@style/AppTheme" />
 
         <!-- 设置页：数据目录 / 延迟 / 风险提示 / 关于 -->

@@ -10,6 +10,7 @@ import com.lody.virtual.remote.VAppInstallerParams;
 import com.lody.virtual.remote.VAppInstallerResult;
 import com.lody.virtual.sandxposed.XposedModuleProfile;
 
+import java.io.File;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -47,35 +48,29 @@ public class LspHooks {
         return selected(c).size();
     }
 
-    /** 启动目标 App 之前调用（后台线程），任何异常都不允许影响启动 */
-    public static void prepare(Context c, String targetPkg) {
+    /** 启动目标 App 之前调用（后台线程），任何异常都不允许影响启动。按分身 userId 独立判断 lsp 开关 */
+    public static void prepare(Context c, String targetPkg, int userId) {
         try {
-            // 自动修复档案：这一级要求「不加载 LSP 模块」时，直接清掉清单，guest 里就不会挂 npatch
+            // 自动修复档案：这一级要求「不加载 LSP 模块」时，直接清掉该分身的清单，guest 里就不会挂模块
+            File cfgDir = new File(c.getFilesDir(), "npatch");
+            File cfgFile = modulesFile(c, userId);
             if (AutoHeal.nowNoModules(c)) {
-                try {
-                    java.io.File f = new java.io.File(new java.io.File(c.getFilesDir(), "npatch"),
-                            "modules.txt");
-                    if (f.exists()) App.log("LSP prepare: AutoHeal 禁用模块, modules.txt deleted=" + f.delete());
-                } catch (Throwable ignored) { }
-                App.log("LSP prepare: AutoHeal -> 不加载任何 LSP 模块 (target=" + targetPkg + ")");
+                if (cfgFile.exists()) App.log("LSP prepare: AutoHeal 禁用模块, modules_" + userId + ".txt deleted=" + cfgFile.delete());
+                App.log("LSP prepare: AutoHeal -> 不加载任何 LSP 模块 (target=" + targetPkg + "@" + userId + ")");
                 InjectLog.w(c, "LSP prepare: 自动修复级别=" + AutoHeal.describe(AutoHeal.level(c, targetPkg))
                         + " -> 本次不注入模块");
                 return;
             }
-            boolean enabled = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getBoolean("lsp_enabled", true);
+            // 每个分身独立开关：当前分身的 lsp 关闭只清它自己的清单，其他分身不受影响
+            boolean enabled = CloneCfg.lsp(c, userId);
             if (!enabled) {
-                // 主界面「加载XP」开关关掉：清掉清单，guest 里就不会加载任何模块
-                try {
-                    java.io.File f = new java.io.File(new java.io.File(c.getFilesDir(), "npatch"),
-                            "modules.txt");
-                    if (f.exists()) App.log("LSP prepare: lsp_enabled=false, modules.txt deleted=" + f.delete());
-                } catch (Throwable ignored) { }
-                App.log("LSP prepare: lsp_enabled=false -> skip");
+                if (cfgFile.exists()) App.log("LSP prepare: lsp_enabled=false(uid=" + userId + "), modules.txt deleted=" + cfgFile.delete());
+                App.log("LSP prepare: uid=" + userId + " lsp=false -> skip");
+                InjectLog.w(c, "LSP prepare: uid=" + userId + " LSP 关闭 -> 不加载外部模块");
                 return;
             }
             Set<String> sel = selected(c);
-            App.log("LSP prepare: target=" + targetPkg + ", selected=" + sel.size() + " " + sel);
+            App.log("LSP prepare: target=" + targetPkg + " uid=" + userId + ", selected=" + sel.size() + " " + sel);
             if (sel.isEmpty()) {
                 App.log("LSP prepare: nothing selected, xposed settings untouched");
                 return;
@@ -90,11 +85,17 @@ public class LspHooks {
             }
             App.log("LSP prepare: vector engine will load " + sel.size() + " modules in guest, "
                     + "vaXposed=" + XposedModuleProfile.isXposedEnable());
-            String cfg = writeModulesTxt(c, sel);
-            App.log("LSP prepare: modules.txt=" + cfg);
+            String cfg = writeModulesTxt(c, sel, userId);
+            App.log("LSP prepare: modules_" + userId + ".txt=" + cfg);
+            if (cfgDir == null) App.log("LSP prepare: npatch dir missing");
         } catch (Throwable t) {
             App.log("LSP prepare failed (启动不受影响)", t);
         }
+    }
+
+    /** 每个分身一份模块清单：files/npatch/modules_<userId>.txt */
+    public static File modulesFile(Context c, int userId) {
+        return new File(new File(c.getFilesDir(), "npatch"), "modules_" + userId + ".txt");
     }
 
     /**
@@ -102,7 +103,7 @@ public class LspHooks {
      * 必须在这里做：guest 进程里的 PackageManager 是 VA 的虚拟 PM，看不到宿主装的模块，
      * 所以在 guest 里查 getApplicationInfo 会 NameNotFoundException。
      */
-    public static String writeModulesTxt(Context c, Set<String> sel) {
+    public static String writeModulesTxt(Context c, Set<String> sel, int userId) {
         try {
             StringBuilder sb = new StringBuilder("# pkg\tapkPath\n");
             int n = 0;
@@ -120,7 +121,7 @@ public class LspHooks {
             }
             java.io.File dir = new java.io.File(c.getFilesDir(), "npatch");
             if (!dir.isDirectory() && !dir.mkdirs()) return null;
-            java.io.File f = new java.io.File(dir, "modules.txt");
+            java.io.File f = modulesFile(c, userId);
             java.io.FileOutputStream out = new java.io.FileOutputStream(f, false);
             try {
                 out.write(sb.toString().getBytes("UTF-8"));

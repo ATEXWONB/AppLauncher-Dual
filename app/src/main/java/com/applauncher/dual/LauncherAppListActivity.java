@@ -5,6 +5,8 @@ import com.carlos.common.App;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.view.View;
+import android.view.WindowManager;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -52,6 +54,16 @@ public class LauncherAppListActivity extends Activity {
     private EditText etSearch;
     private String query = "";
     private AppAdapter adapter;
+    private boolean picked;
+
+    private void hideIme() {
+        try {
+            android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)
+                    getSystemService(INPUT_METHOD_SERVICE);
+            View f = getCurrentFocus();
+            if (imm != null && f != null) imm.hideSoftInputFromWindow(f.getWindowToken(), 0);
+        } catch (Throwable ignored) { }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,10 +91,25 @@ public class LauncherAppListActivity extends Activity {
                 darkToast("打不开权限页，请到「设置-应用-权限」里手动开");
         });
         findViewById(R.id.btn_manual_pkg).setOnClickListener(v -> showManualPkgDialog());
+        // 关键修复（选 12 变 13）：搜索框之前会自动抢焦点、弹出输入法；
+        // 输入法弹出/收起时窗口 resize，列表整体位移，手指按在第 12 项上、ACTION_UP
+        // 落到已经挪走的第 13 项上。这里彻底禁掉自动弹输入法 + 列表不随输入法重排，
+        // 并把初始焦点交给根布局（必须在 etSearch 初始化之后执行）。
+        try {
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+            hideIme();
+            etSearch.clearFocus();
+            View root = findViewById(android.R.id.content);
+            root.setFocusableInTouchMode(true);
+            root.requestFocus();
+        } catch (Throwable t) { App.log("AppList init focus failed", t); }
         adapter = new AppAdapter();
         ListView list = findViewById(R.id.list);
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, v, pos, id) -> {
+            if (picked || pos < 0 || pos >= items.size()) return;
+            picked = true;
             InstalledAppScanner.Entry it = items.get(pos);
             String apk = it.apkPath;
             if (apk == null) apk = InstalledAppScanner.findApkPath(this, it.pkg, null);  // 选中时才去找 APK
@@ -90,7 +117,7 @@ public class LauncherAppListActivity extends Activity {
             result.putExtra(EXTRA_PACKAGE, it.pkg);
             result.putExtra(EXTRA_LABEL, it.label);
             result.putExtra(EXTRA_APK_PATH, apk);
-            App.log("AppList selected " + it.pkg + " apk=" + apk);
+            App.log("AppList clicked pos=" + pos + " pkg=" + it.pkg + " label=" + it.label + " apk=" + apk);
             setResult(RESULT_OK, result);
             finish();
         });

@@ -113,18 +113,14 @@ public final class SoBootstrap {
             }
             boolean lspEngine = isLspEngine(ctx);
             App.log("SoBootstrap: 加载方案=" + (lspEngine ? "LSP模块" : "外挂(dlopen/xDL)"));
-            // LSP 方案：总开关 lsp_enabled 关闭时一律不加载，且由内置模块接管时不重复加载
-            // 外挂方案：不看总开关，直接在本线程把库插进进程
-            boolean lspOn = true;
-            try {
-                lspOn = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
-                        .getBoolean("lsp_enabled", true);
-            } catch (Throwable ignored) { }
-            if (lspEngine && !lspOn) {
-                App.log("SoBootstrap: lsp_enabled=false -> 不加载动态库（内置模块未运行）");
-                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: LSP 总开关关闭");
-                App.log("动态库加载结果：未加载——LSP 总开关关闭，本次没有加载任何库");
-                writeSummary(ctx, "未加载：LSP 总开关关闭");
+            // 动态库开关：按当前 guest 分身（VA userId）独立的 cfg_inject_<uid> 判断，
+            // 与 LSP 模块开关无关。之前这里看全局 lsp_enabled，导致「关动态库开 LSP」仍加载。
+            final int uid = CloneCfg.currentUid();
+            if (!CloneCfg.guestInject(ctx)) {
+                App.log("SoBootstrap: uid=" + uid + " inject=false -> 不加载动态库");
+                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " uid=" + uid + " SKIP: 动态库开关关闭");
+                App.log("动态库加载结果：未加载——分身 uid=" + uid + " 动态库开关关闭，本次没有加载任何库");
+                writeSummary(ctx, "未加载：uid=" + uid + " 动态库开关关闭");
                 return;
             }
             if (AutoHeal.nowNoSo(ctx)) {
@@ -223,11 +219,11 @@ public final class SoBootstrap {
             delay = p.getInt("inject_delay_ms", 3000);
             mode = p.getString("so_load_mode", "par");
             if (mode == null) mode = "par";
-            // 主界面的「加载库」开关优先：关掉就什么都不加载
-            if (!p.getBoolean("inject_enabled", true)) {
-                App.log("SoBootstrap: inject_enabled=false -> skip all libs");
+            // 该分身自己的「加载动态库」开关优先：关掉就什么都不加载
+            if (!CloneCfg.guestInject(ctx)) {
+                App.log("SoBootstrap: uid=" + CloneCfg.currentUid() + " inject=false -> skip all libs");
                 InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 加载库开关已关闭");
-                App.log("动态库加载结果：未加载——主界面「加载库」开关处于关闭");
+                App.log("动态库加载结果：未加载——该分身「加载动态库」开关处于关闭");
                 writeSummary(ctx, "未加载：加载库开关关闭");
                 return;
             }

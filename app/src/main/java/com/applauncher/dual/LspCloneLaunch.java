@@ -46,7 +46,7 @@ public final class LspCloneLaunch {
                 }
             }
             // 让 guest 进程里的框架知道要加载哪些模块（含模块自身）
-            LspHooks.prepare(ctx, pkg);
+            LspHooks.prepare(ctx, pkg, 0);
             LspVector.preparePrefs(ctx);
             return launch(ctx, pkg);
         } catch (Throwable t) {

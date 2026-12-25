@@ -60,8 +60,7 @@ public final class LspVector {
                 Log.w(TAG, "host context is null, skip vector bootstrap");
                 return;
             }
-            // 内置模块：动态库加载器。在 guest Application 创建之前就把库装进目标进程，
-            // 不依赖任何外部工具；总开关 lsp_enabled 关闭时这一步直接不执行。
+            // 内置模块：动态库加载器。只受当前分身的 inject 开关控制（与 lsp 开关解耦）。
             try {
                 SoModule.bootstrap(host, packageName);
             } catch (Throwable t) {
@@ -69,10 +68,14 @@ public final class LspVector {
             }
             // 外部数据 IO 重定向：先于 VA 的 redirectSdcardAndroidData 生效（它在本方法返回后才跑）
             redirectExternalStorage(host);
-            Set<String> selected = selectedModules(host);
+            final int vsUid = guestUserId();
+            final boolean lspOn = CloneCfg.guestLsp(host);
+            Set<String> selected = lspOn ? selectedModules(host) : new LinkedHashSet<String>();
             sStarted = true; // 先置位，防止重入
-            // 模块清单由宿主进程在启动前写好（guest 里的 PackageManager 是 VA 虚拟 PM，查不到宿主模块）
-            File cfg = new File(host.getFilesDir(), "npatch/modules.txt");
+            // 模块清单由宿主进程在启动前按分身 userId 写好：files/npatch/modules_<uid>.txt
+            File cfg = new File(host.getFilesDir(), "npatch/modules_" + vsUid + ".txt");
+            InjectLog.w(host, "LspVector: uid=" + vsUid + " lspOn=" + lspOn
+                    + " cfg=" + cfg.getName() + " exists=" + cfg.isFile());
 
             // ---------- 载荷总是要装：即使没勾任何 Xposed 模块，
             // 我们也要它提供的 Java 方法 hook 能力（外部存储虚拟化） ----------
@@ -110,7 +113,7 @@ public final class LspVector {
             if (vsRoot != null) {
                 System.setProperty("applauncher.vs.pkg", packageName);
                 System.setProperty("applauncher.vs.root", vsRoot);
-                ensureSelfModule(host);
+                ensureSelfModule(host, vsUid);
             }
             System.setProperty("applauncher.lsp.cfg", cfg.getAbsolutePath());
             System.setProperty("applauncher.lsp.log", LogStore.injectLog(host).getAbsolutePath());
@@ -153,25 +156,27 @@ public final class LspVector {
      * 把「我们自己」写进 modules.txt：驱动只有在模块清单非空时才会真正初始化 hook 引擎。
      * 行格式沿用驱动里的 "pkg\tapkPath"，宿主 APK 自身就带 assets/xposed_init。
      */
-    private static void ensureSelfModule(Context host) {
+    private static void ensureSelfModule(Context host, int uid) {
         try {
             Context hostCtx = hostContext();
             String apk = hostCtx == null ? null : hostCtx.getPackageCodePath();
             if (apk == null) return;
             String hostPkg = hostCtx.getPackageName();
-            File cfg = new File(host.getFilesDir(), "npatch/modules.txt");
+            File cfg = new File(new File(host.getFilesDir(), "npatch"), "modules_" + uid + ".txt");
             File dir = cfg.getParentFile();
             if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
             StringBuilder sb = new StringBuilder();
             sb.append("# pkg\tapkPath\n");
             sb.append(hostPkg).append('\t').append(apk).append('\n');
-            if (cfg.isFile()) {
-                for (String line : readLines(cfg)) {
+            // 只保留该分身自己的外部模块（per-user 清单，互不污染）
+            File userCfg = LspHooks.modulesFile(host, uid);
+            if (userCfg.isFile() && !userCfg.equals(cfg)) {
+                for (String line : readLines(userCfg)) {
                     if (line == null) continue;
                     String t = line.trim();
                     if (t.isEmpty() || t.startsWith("#")) continue;
                     if (t.startsWith(hostPkg + "\t")) continue;
-                    sb.append(t).append('\n');
+                    if (sb.indexOf(t) < 0) sb.append(t).append('\n');
                 }
             }
             FileOutputStream out = new FileOutputStream(cfg, false);

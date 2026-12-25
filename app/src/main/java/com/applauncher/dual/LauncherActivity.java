@@ -144,6 +144,8 @@ public class LauncherActivity extends Activity {
         setContentView(R.layout.launcher_main);
         enableMaxRefreshRate();
         LogStore.ensure(this);
+        // LSPlant 引擎自检（借鉴 fxx64 的 liblsplant.so 方案；失败不影响启动）
+        try { LsPlant.ensureLoaded(getApplicationContext()); } catch (Throwable ignored) { }
         // 每次打开 App 刷新一次捐赠者名单（后台线程，走国内镜像）
         Donors.refresh(this, null);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -195,6 +197,7 @@ public class LauncherActivity extends Activity {
                 selectedPkg = c.pkg;
                 selectedLabel = c.label;
                 selectedUserId = c.userId;
+                CloneCfg.ensureFor(this, c);
                 prefs.edit().putString(KEY_PKG, c.pkg).putString(KEY_LABEL, c.label)
                         .putInt("saved_user_id", c.userId).apply();
             }
@@ -211,35 +214,23 @@ public class LauncherActivity extends Activity {
         if (rowInject != null) rowInject.setOnClickListener(v -> setInjectEnabled(!injectEnabled()));
         if (rowLspSwitch != null) rowLspSwitch.setOnClickListener(v -> {
             boolean on = !lspEnabled();
-            if (!on && !"xdl".equals(prefs.getString("so_engine", "lsp"))) {
-                // 动态库方案还是「LSP 模块加载」时，关掉总开关等于让库全都不加载，必须先确认
-                new AlertDialog.Builder(this)
-                        .setTitle("关闭加载 LSP 模块？")
-                        .setMessage("当前动态库加载方式为「LSP 模块加载」。\n关闭后动态库将无法正常加载，\n可前往「动态库 → 外挂方案」改用 dlopen/xDL 方式加载。")
-                        .setPositiveButton("仍然关闭", (d, w) -> {
-                            prefs.edit().putBoolean("lsp_enabled", false).apply();
-                            App.log("launcher: lsp_enabled=false (confirmed)");
-                            updateLspSwitchUI();
-                            rePrepareFastAsync();
-                        })
-                        .setNegativeButton("取消", null)
-                        .show();
-                return;
-            }
-            prefs.edit().putBoolean("lsp_enabled", on).apply();
-            App.log("launcher: lsp_enabled=" + on);
+            // 每个分身独立保存：只改当前分身（userId）的 LSP 开关，不影响其它分身
+            CloneCfg.setLsp(this, selectedUserId, on);
+            syncCfgToStore();
+            App.log("launcher: cfg lsp(uid=" + selectedUserId + ")=" + on);
             updateLspSwitchUI();
-            rePrepareFastAsync();
+            onCloneConfigChanged();
         });
         updateLspSwitchUI();
         tvVlocState = findViewById(R.id.tv_vloc_state);
         View rowVloc = findViewById(R.id.row_vloc_switch);
         if (rowVloc != null) rowVloc.setOnClickListener(v -> {
-            boolean on = !prefs.getBoolean("vloc_enabled", true);
-            prefs.edit().putBoolean("vloc_enabled", on).apply();
-            App.log("vloc_enabled -> " + on);
+            boolean on = !vlocEnabled();
+            CloneCfg.setVloc(this, selectedUserId, on);
+            syncCfgToStore();
+            App.log("launcher: cfg vloc(uid=" + selectedUserId + ")=" + on);
             updateVlocSwitchUI();
-            rePrepareFastAsync();
+            onCloneConfigChanged();
             toastOnce(on ? "模拟定位已开启（已保存的坐标启动时生效）" : "模拟定位已关闭（所有坐标不生效）");
         });
         updateVlocSwitchUI();
@@ -401,9 +392,12 @@ public class LauncherActivity extends Activity {
         selectedPkg = c.pkg;
         selectedLabel = c.label;
         selectedUserId = c.userId;
+        CloneCfg.ensureFor(this, c);
         prefs.edit().putInt("last_clone_id", c.id).putString(KEY_PKG, c.pkg)
                 .putString(KEY_LABEL, c.label).putInt("saved_user_id", c.userId).apply();
-        App.log("openCloneConfig id=" + c.id + " pkg=" + c.pkg + " user=" + c.userId);
+        App.log("openCloneConfig id=" + c.id + " pkg=" + c.pkg + " user=" + c.userId
+                + " cfg inject=" + CloneCfg.inject(this, c.userId) + " lsp=" + CloneCfg.lsp(this, c.userId)
+                + " vloc=" + CloneCfg.vloc(this, c.userId));
         if (panelConfig != null) {
             updateUI();
             if (ivCfgIcon != null) ivCfgIcon.setImageDrawable(loadAppIcon(c.pkg));
@@ -557,7 +551,85 @@ public class LauncherActivity extends Activity {
     }
 
     private boolean lspEnabled() {
-        return prefs.getBoolean("lsp_enabled", true);
+        return CloneCfg.lsp(this, selectedUserId);
+    }
+
+    private boolean vlocEnabled() {
+        return CloneCfg.vloc(this, selectedUserId);
+    }
+
+    /** 把当前分身的三个开关同步进 CloneStore（JSON 持久化，重启后恢复） */
+    private void syncCfgToStore() {
+        if (selectedCloneId >= 0) {
+            CloneStore.setCfg(this, selectedCloneId,
+                    CloneCfg.inject(this, selectedUserId),
+                    CloneCfg.lsp(this, selectedUserId),
+                    CloneCfg.vloc(this, selectedUserId));
+        }
+    }
+
+    /**
+     * 分身启动配置变化后：
+     * 关键修复——之前后台槽位已经按旧配置预热好了（prewarmSlot 拉起的 guest 进程里
+     * SoModule 已经用旧开关跑过加载），只 invalidate 不杀进程的话，点「启动」复用的
+     * 还是那个旧进程 → 出现「明明关了动态库，启动后还是加载了」。
+     * 所以这里必须先把该分身的 guest 进程杀掉，再按新配置重新 prepare + prewarm。
+     */
+    private void onCloneConfigChanged() {
+        final String pkg = selectedPkg;
+        final int userId = selectedUserId;
+        if (selectedCloneId < 0 || pkg == null) { rePrepareFastAsync(); return; }
+        FastCore.invalidate(this, pkg, userId);
+        new Thread(() -> {
+            try {
+                App.log("cfgChange: kill guest " + pkg + "@" + userId + " (旧配置预热进程作废)");
+                VActivityManager.get().killAppByPkg(pkg, userId);
+            } catch (Throwable t) { App.log("cfgChange kill failed", t); }
+            // 实测发现 VA 的 killAppByPkg 对「已预热槽位进程」不一定生效（进程还活着、旧配置的
+            // libmcmod 还 map 着）——所以直接从 /proc 找到 guest pid 再 kill -9 兜底。
+            forceKillGuest(pkg, userId);
+            waitUserAppGone(pkg, userId, 3000);
+            prepareFastAsync();
+        }, "cfg-change-reprepare").start();
+    }
+
+    /** 直接遍历 /proc 找该分身/该包的 guest 进程并 kill -9（同 uid 进程可直接发信号） */
+    private void forceKillGuest(String pkg, int userId) {
+        try {
+            int self = android.os.Process.myPid();
+            String host = getPackageName();
+            java.io.File[] ps = new java.io.File("/proc").listFiles();
+            if (ps == null) return;
+            for (java.io.File d : ps) {
+                String name = d.getName();
+                if (!name.matches("\\d+")) continue;
+                int pid = Integer.parseInt(name);
+                if (pid == self) continue;
+                String cmd = readProcCmdline(pid);
+                if (cmd == null || cmd.isEmpty()) continue;
+                if (cmd.contains(":va_core") || cmd.contains(host + "\\u0000") ) continue;
+                boolean hit = (pkg != null && cmd.contains(pkg))
+                        || (cmd.startsWith(host + ":") && (cmd.contains(":p") || cmd.contains("(分身)")));
+                if (!hit) continue;
+                App.log("forceKillGuest: kill -9 pid=" + pid + " cmd=" + cmd.replace('\0', ' ').trim());
+                try { android.os.Process.sendSignal(pid, 9); }
+                catch (Throwable t) {
+                    try { Runtime.getRuntime().exec(new String[]{"kill", "-9", String.valueOf(pid)}); } catch (Throwable ignored) { }
+                }
+            }
+        } catch (Throwable t) { App.log("forceKillGuest failed", t); }
+    }
+
+    private static String readProcCmdline(int pid) {
+        java.io.FileInputStream in = null;
+        try {
+            in = new java.io.FileInputStream("/proc/" + pid + "/cmdline");
+            byte[] b = new byte[256];
+            int n = in.read(b);
+            if (n <= 0) return "";
+            return new String(b, 0, n, "UTF-8");
+        } catch (Throwable t) { return null; }
+        finally { if (in != null) try { in.close(); } catch (Throwable ignored) { } }
     }
 
     private void updateLspSwitchUI() {
@@ -751,16 +823,18 @@ public class LauncherActivity extends Activity {
 
     /** 注入开关：某些游戏自带 bytehook/shadowhook，和 VA 的 native hook 冲突会 SIGSEGV，可临时关掉 */
     private boolean injectEnabled() {
-        return prefs.getBoolean("inject_enabled", true);
+        return CloneCfg.inject(this, selectedUserId);
     }
 
     private void setInjectEnabled(boolean on) {
-        prefs.edit().putBoolean("inject_enabled", on).apply();
+        // 只写当前分身的配置，不再动全局 inject_enabled（其它分身互不影响）
+        CloneCfg.setInject(this, selectedUserId, on);
+        syncCfgToStore();
         if (!on) clearInjectFlag();
-        App.log("inject_enabled -> " + on);
+        App.log("launcher: cfg inject(uid=" + selectedUserId + ") -> " + on);
         updateInjectUI();
-        rePrepareFastAsync();
-        toastOnce(on ? "注入已开启" : "注入已关闭，本次启动不加载 SO");
+        onCloneConfigChanged();
+        toastOnce(on ? "动态库加载已开启（仅当前分身）" : "动态库加载已关闭（仅当前分身），本次启动不加载动态库");
     }
 
     private void clearInjectFlag() {
@@ -792,7 +866,7 @@ public class LauncherActivity extends Activity {
     /** 启动页「模拟定位」总开关的状态文案 */
     private void updateVlocSwitchUI() {
         if (tvVlocState == null) return;
-        boolean on = prefs.getBoolean("vloc_enabled", true);
+        boolean on = vlocEnabled();
         double lat = Double.longBitsToDouble(prefs.getLong("vloc_lat_bits", Double.doubleToLongBits(0)));
         double lng = Double.longBitsToDouble(prefs.getLong("vloc_lng_bits", Double.doubleToLongBits(0)));
         boolean has = lat != 0 || lng != 0;
@@ -923,12 +997,12 @@ public class LauncherActivity extends Activity {
 
     /** 启动前把已保存的坐标下发给这个包（总开关关着就确保它是关闭状态） */    private void applyVlocBeforeLaunch(String pkg, int userId) {
         try {
-            boolean on = prefs.getBoolean("vloc_enabled", true);
+            boolean on = CloneCfg.vloc(this, userId);
             double lat = Double.longBitsToDouble(prefs.getLong("vloc_lat_bits", Double.doubleToLongBits(0)));
             double lng = Double.longBitsToDouble(prefs.getLong("vloc_lng_bits", Double.doubleToLongBits(0)));
             if (!on || lat == 0 || lng == 0) {
                 VirtualLocationActivity.closeFor(userId, pkg);
-                App.log("vloc: disabled -> close for " + pkg + "@" + userId);
+                App.log("vloc: disabled(uid=" + userId + ") -> close for " + pkg + "@" + userId);
                 return;
             }
             VirtualLocationActivity.applyToTarget(userId, pkg, lat, lng);
@@ -1704,30 +1778,20 @@ public class LauncherActivity extends Activity {
     private void applyVirtualStorage(String pkg, int userId) {
         try {
             boolean on = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("vs_enabled", true);
+            // 四路径隔离：先把该分身的内部沙盒目录建好
+            // files/clones/u<uid>/{data/<pkg>, storage/Android/{data,obb,media}/<pkg>}
+            String root = CloneSandbox.prepare(this, pkg, userId);
             if (!on) {
-                App.log("VS: vs_enabled=false, skip (VA default android_data redirect)");
+                App.log("VS: vs_enabled=false, skip VS setVirtualStorage (sandbox still at " + root + ")");
                 return;
             }
-            String root = ExtRoot.prepare(this, pkg, userId);
             ExtRoot.sweepDupAsync(root);
             App.log("VS root mode=" + (ExtRoot.isCustom(this) ? "custom"
                     : (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("ext_media_dir", false)
-                    ? "media" : "data")) + " -> " + root);
+                    ? "media" : "sandbox")) + " -> " + root);
             java.io.File dir = new java.io.File(root);
             if (!dir.exists() && !dir.mkdirs()) {
                 App.log("VS: mkdirs failed -> " + root);
-            }
-            // VS 整卡映射后，guest 的 Android/{data,media,obb}/<pkg> 都要落在这里，
-            // 但 AAR 只会预建 Android/{data,media,obb} 这层，分包目录得我们自己建，
-            // 否则 guest 里 stat/open 直接 ENOENT（就是探针 exists=false 的原因）
-            String[] pre = new String[]{
-                    root + "/Android/data/" + pkg + "/files",
-                    root + "/Android/media/" + pkg,
-                    root + "/Android/obb/" + pkg
-            };
-            for (String p : pre) {
-                java.io.File f = new java.io.File(p);
-                if (!f.exists() && !f.mkdirs()) App.log("VS: mkdirs failed -> " + p);
             }
             com.lody.virtual.client.ipc.VirtualStorageManager vsm =
                     com.lody.virtual.client.ipc.VirtualStorageManager.get();
@@ -1783,16 +1847,21 @@ public class LauncherActivity extends Activity {
             }
             String comp = FastCore.resolveAndCache(this, pkg);
             if (comp == null) { App.log("FastCore.prepare: 解析不到启动组件"); return false; }
-            LspHooks.prepare(this, pkg);
+            // LSP 模块：按该分身自己的 lsp 开关写 per-user 清单（modules_<uid>.txt）
+            LspHooks.prepare(this, pkg, userId);
+            final boolean cfgInject = CloneCfg.inject(this, userId);
+            final boolean cfgLsp = CloneCfg.lsp(this, userId);
+            final boolean cfgVloc = CloneCfg.vloc(this, userId);
             try {
-                if (injectEnabled()) {
+                if (cfgInject) {
                     int learned = prefs.getInt("inject_delay_ok", 0);
                     int delay = Math.max(3000, learned);   // 与 attempt=1 时的取值保持一致
                     prefs.edit().putInt("inject_delay_ms", delay)
                             .putInt("inject_delay_used", delay).apply();
                 }
             } catch (Throwable ignored) { }
-            if (!skipInjectThisLaunch) prepareInjectBeforeLaunch();
+            App.log("FastCore.prepare cfg uid=" + userId + " inject=" + cfgInject + " lsp=" + cfgLsp + " vloc=" + cfgVloc);
+            if (!skipInjectThisLaunch) prepareInjectBeforeLaunch(userId);
             applyVlocBeforeLaunch(pkg, userId);
             applyVirtualStorage(pkg, userId);
             FastCore.markPrepared(this, pkg, userId);
@@ -1891,14 +1960,14 @@ public class LauncherActivity extends Activity {
                 }
             }
 
-            // LSP 总开关关闭时不再自动打开，尊重用户在启动页的选择
-            LspHooks.prepare(this, pkg);
+            // LSP 模块开关按当前分身（userId）读取，不再使用全局开关
+            LspHooks.prepare(this, pkg, userId);
 
             // 注入延迟自适应：库在 MC 初始化早期 hook 容易把它弄崩，
             // 首次用 max(3s, 上次成功的延迟)，重试时每次再 +1.5s（最多 12s）。
             // 上次成功用的延迟会记进 inject_delay_ok，避免每次开游戏都要先崩两次才起来。
             try {
-                if (injectEnabled()) {
+                if (CloneCfg.inject(this, userId)) {
                     int learned = prefs.getInt("inject_delay_ok", 0);
                     int base = Math.max(3000, learned);
                     int delay = Math.min(base + (attempt - 1) * 1500, 12000);
@@ -1910,8 +1979,8 @@ public class LauncherActivity extends Activity {
             } catch (Throwable ignored) { }
 
             // 注入库：必须在 guest 进程创建之前把 flag/temp.so 备好，否则 guest 的 2s 检查点看不到
-            if (!skipInjectThisLaunch) prepareInjectBeforeLaunch();
-            // 虚拟定位：总开关开着且有坐标就下发（按该分身 userId 下发），否则确保关闭
+            if (!skipInjectThisLaunch) prepareInjectBeforeLaunch(userId);
+            // 虚拟定位：按该分身自己的 vloc 开关 + 坐标下发，否则确保关闭
             applyVlocBeforeLaunch(pkg, userId);
 
             cleanStale(pkg, userId);
@@ -2095,11 +2164,14 @@ public class LauncherActivity extends Activity {
 
 
     /** 拉起 guest 之前就把注入条件备好：库文件就绪 + auto_inject.so 标记写好 */
-    private void prepareInjectBeforeLaunch() {
+    private void prepareInjectBeforeLaunch() { prepareInjectBeforeLaunch(selectedUserId); }
+
+    private void prepareInjectBeforeLaunch(int uid) {
         try {
-            if (!injectEnabled()) {
+            if (!CloneCfg.inject(this, uid)) {
                 clearInjectFlag();
-                InjectLog.w(this, "prepare: inject DISABLED, flag cleared");
+                InjectLog.w(this, "prepare: inject DISABLED (uid=" + uid + "), flag cleared");
+                App.log("prepareInject: uid=" + uid + " inject=false -> skip all libs");
                 return;
             }
             int n = soLibCount();
@@ -2167,7 +2239,7 @@ public class LauncherActivity extends Activity {
 
     // ===== SO 热加载：优先 root + TInjector，降级 VA 进程内 System.load =====
     private void doSoInject(String pkg) {
-        if (!injectEnabled()) {
+        if (!CloneCfg.inject(this, selectedUserId)) {
             App.log("doSoInject: DISABLED by user switch, skip loading SO");
             clearInjectFlag();
             return;

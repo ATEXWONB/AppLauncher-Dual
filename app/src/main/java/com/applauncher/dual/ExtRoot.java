@@ -53,12 +53,14 @@ public final class ExtRoot {
      * 自定义路径的情况在原路径后拼 "/u&lt;userId&gt;"（user0 直接用原路径）。
      */
     public static String resolveForUser(Context ctx, int userId) {
-        String base = resolve(ctx);
-        if (userId <= 0) return base;
-        if (!isCustom(ctx) && base.endsWith("/0")) {
-            return base.substring(0, base.length() - 2) + "/" + userId;
-        }
-        return base + "/u" + userId;
+        // 用户自定义路径优先（保持旧行为）；其次显式切到 Android/media；默认走分身内部沙盒
+        if (isCustom(ctx)) return resolve(ctx) + (userId > 0 ? "/u" + userId : "");
+        try {
+            SharedPreferences p = ctx.getSharedPreferences(SP, Context.MODE_PRIVATE);
+            if (p.getBoolean("ext_media_dir", false)) return MEDIA_BASE + "/" + userId;
+        } catch (Throwable ignored) { }
+        // v1.5：四路径隔离——虚拟卡根落到每个分身自己的内部目录 files/clones/u<userId>/storage
+        return CloneSandbox.storageRootPath(ctx, userId);
     }
 
     /** 建好根与 guest 的 Android/{data,media,obb}/&lt;pkg&gt; 骨架，返回根（user0，兼容旧调用） */

@@ -187,13 +187,21 @@ public class VirtualLocationActivity extends Activity {
                 .putLong("vloc_lng_bits", Double.doubleToLongBits(lng))
                 .putString("vloc_pkg", pkg)
                 .apply();
-        boolean on = prefs.getBoolean("vloc_enabled", true);
-        if (on) applyToTarget(pkg, lat, lng);
+        // 按每个分身自己的模拟定位开关分别下发/关闭
+        int applied = 0, skipped = 0;
+        try {
+            java.util.List<CloneStore.Clone> cs = CloneStore.list(this);
+            for (CloneStore.Clone c : cs) {
+                if (!pkg.equals(c.pkg)) continue;
+                if (CloneCfg.vloc(this, c.userId)) { applyToTarget(c.userId, pkg, lat, lng); applied++; }
+                else { closeFor(c.userId, pkg); skipped++; }
+            }
+        } catch (Throwable ignored) { }
         updateState();
-        LauncherActivity.toastOn(this, on
-                ? "已保存并下发：" + trimNum(lat) + ", " + trimNum(lng) + "（重开目标生效）"
-                : "已保存；但「模拟定位」总开关是关的，启动时不会生效");
-        App.log("VirtualLocation save pkg=" + pkg + " lat=" + lat + " lng=" + lng + " enabled=" + on);
+        LauncherActivity.toastOn(this, applied > 0
+                ? "已保存并下发：" + trimNum(lat) + ", " + trimNum(lng) + "（已开启模拟定位的分身 " + applied + " 个，重开生效）"
+                : "已保存；但该应用所有分身的「模拟定位」开关都是关的，启动时不会生效");
+        App.log("VirtualLocation save pkg=" + pkg + " lat=" + lat + " lng=" + lng + " applied=" + applied + " skipped=" + skipped);
     }
 
     /** 总部下发：mode=2（用自身位置）+ setLocation（user0，兼容旧调用） */
@@ -241,7 +249,7 @@ public class VirtualLocationActivity extends Activity {
         boolean on = prefs.getBoolean("vloc_enabled", true);
         double lat = Double.longBitsToDouble(prefs.getLong("vloc_lat_bits", Double.doubleToLongBits(0)));
         double lng = Double.longBitsToDouble(prefs.getLong("vloc_lng_bits", Double.doubleToLongBits(0)));
-        tvState.setText("总开关: " + (on ? "开" : "关")
+        tvState.setText("各分身独立开关（启动配置页内设置）"
                 + " · 当前保存: " + (lat == 0 && lng == 0 ? "无" : trimNum(lat) + ", " + trimNum(lng))
                 + (mapAlive ? " · 地图: 可用" : " · 地图: 不可用（无图模式）"));
     }
